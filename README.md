@@ -148,7 +148,9 @@ PhiraEditor/
 
 ## 编译与更新
 
-环境：Windows 10/11、PowerShell，以及 MinGW-w64 / TDM-GCC 的 `g++`（C++11）。
+运行环境：Windows 7 SP1 及以上（推荐 Windows 10 / 11）。界面使用 GDI+，预览优先使用 Direct3D 11（运行时动态加载）；系统缺少 D3D11 或 D3DCompiler 时自动回退 GDI+ 绘制。
+
+编译环境：Windows + PowerShell，以及 MinGW-w64 / TDM-GCC 的 `g++`（C++11）。
 
 ```bat
 build.bat
