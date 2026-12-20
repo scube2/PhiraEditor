@@ -160,21 +160,6 @@ build.bat
 
 脚本使用 TDM-GCC 4.9.2（C++11，`-O3`，`-municode -mwindows`）编译 `src\` 下的 14 个源文件，输出 `release\PhiraEditor.exe`，并把 `third_party\audio_core\audio_core.dll`、`assets\default_picture.png`、`assets\fonts\`、`assets\skins\` 同步到 `release\`。构建前请先关闭正在运行的 `PhiraEditor.exe`。
 
-## 发布更新（维护者）
-
-仓库中只保留源码、编译好的程序和运行资源，以及必要说明文档；新的可执行包通过 GitHub Releases 分发。每次更新按以下流程操作：
-
-1. 修改源码或资源后运行 `build.bat`，重新生成 `release\` 下的程序与资源。
-2. 把 `release\` 中的全部内容（`PhiraEditor.exe`、`audio_core.dll`、`default_picture.png`、`fonts\`、`skins\`）连同 `README.md`、`LICENSE`、`THIRD_PARTY_NOTICES.md` 一起压缩为 `PhiraEditor-win64.zip`，压缩包内不要多套一层文件夹。
-3. 提交并推送源码、README、资源与新的 `release\` 文件：
-   ```bat
-   git add .
-   git commit -m "更新说明"
-   git push
-   ```
-4. 打开 GitHub 仓库右侧的 **Releases → Create a new release**：Tag 填一个日期（例如 `2026.12.20`），Title 填 `PhiraEditor`，把 `PhiraEditor-win64.zip` 拖入 **Attach binaries**，勾选 **Set as the latest release**，然后点击 **Publish release**。
-5. 以后每次都把附件命名为 `PhiraEditor-win64.zip`；固定直链 `https://github.com/scube2/PhiraEditor/releases/latest/download/PhiraEditor-win64.zip` 会自动指向最新一次发布的压缩包。右侧的 **Packages** 用于 npm / Docker 等包管理，本项目不使用，保持 `No packages published` 即可。
-
 ## 许可证
 
 本项目原创代码、构建脚本与文档以 MIT 许可证开源，详见 [LICENSE](LICENSE)。`assets/skins/`（Phigros 官方资源包）、`assets/fonts/cmdysj.ttf` 与 `third_party/` 中的第三方组件不适用 MIT 许可证，具体见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
