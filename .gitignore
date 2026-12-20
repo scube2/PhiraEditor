@@ -1,0 +1,16 @@
+# 构建临时文件
+build_tmp/
+*.o
+*.obj
+*.pdb
+*.log
+*.tmp
+
+# 编辑器 / 系统
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+
+# 注意：third_party/audio_core/libaudio_core.a 和 release/ 下的文件需要提交到仓库，不要忽略。

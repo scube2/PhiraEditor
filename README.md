@@ -1,0 +1,156 @@
+# PhiraEditor
+
+> **简介（100 字以内）**：Windows 端 Phigros/RPE 谱面编辑器：1 帧=1 ms 精确编辑多判定线、事件与音符，支持 PEZ/ZIP/JSON、材质包、打击音效与 Direct3D 11 预览。
+
+Windows 桌面端的 **Phigros / RPE 谱面编辑器**（C++11 · Win32 · Direct3D 11 预览渲染 + GDI+ 界面）。面向需要按精确帧号编辑谱面的场景，支持多判定线、事件层、材质包预览与打击音效。
+
+## 核心约定
+
+- **1 帧 = 1 ms（固定不可调）**。时间轴、光标、音符与事件的时间都按帧号输入和显示；有音频时总帧数等于音频时长，谱面与音频同起同止。
+- **添加音符按指定帧号**：顶栏或右栏帧号框定位/输入帧号，再通过 `Q/W/E/R`、右栏按钮或 `Ctrl+左键` 打开“添加音符”弹窗，填写帧号、X、Hold 尾帧等属性后确定。
+- **主页面只读与定位**：主页面的输入框只用于定位光标或查看只读信息；所有修改（音符时间、X、Hold 尾帧、事件范围与数值等）都在属性弹窗里完成。
+- 按钮悬停约 0.65 秒显示功能提示；输入框为自绘交互（点击落光标、拖动选字、双击全选、`Ctrl+A`、▲▼ 步进、编辑时屏蔽页面快捷键）。
+- 编辑器不分析音频、不显示波形：导入音频只用于预览播放；音符到判定线时播放材质包里的打击音效（`wav` 优先，其次内置 OGG Vorbis 解码 `click/drag/flick.ogg`；材质包缺失或无法解码时才用内置合成音）。顶栏“打击音量”按钮可打开弹窗调整预览打击音效音量（0~200%，默认 100%），确定后立即试听一次。
+
+## 目录结构
+
+```text
+PhiraEditor/
+├─ README.md                 项目说明
+├─ UPDATE.md                 更新方式说明（修改源码/资源、构建、发布流程）
+├─ build.bat / build.ps1     一键编译并同步资源到 release/
+├─ src/
+│  ├─ main.cpp               入口、窗口过程、双缓冲、禁用输入法
+│  ├─ app.cpp                状态、输入框、鼠标与快捷键、弹窗、撤销重做、播放、文件读写
+│  ├─ ui.cpp                 布局、绘制、命中测试、tooltip、帮助
+│  ├─ editbox.cpp            自绘输入框逻辑
+│  ├─ hitsound.cpp           打击音效加载与混音播放
+│  ├─ noteskin.cpp           材质包加载、音符 / Hold / 背景绘制与缓存
+│  ├─ preview_gpu.cpp        Direct3D 11 GPU 预览渲染（动态加载，失败回退 GDI+）
+│  ├─ chart.cpp              数据模型、RPE / 旧版 Phigros 谱面读写、导出事件规范化
+│  ├─ eval.cpp               缓动 / 贝塞尔 / 表达式、BPM、事件轨、流速、父线、音符几何
+│  ├─ audio_doc.cpp          音频文档与后台解码线程（只解码）
+│  ├─ json.cpp / zip.cpp / common.cpp / beat.cpp
+│  └─ include/               全部头文件
+├─ third_party/
+│  ├─ stb_vorbis.c           OGG Vorbis 解码（供 hitsound.cpp 使用）
+│  └─ audio_core/            audio_core.dll、libaudio_core.a（预编译音频解码库）
+├─ assets/                   构建时同步到 release/ 的素材
+│  ├─ default_picture.png    1×1 纯黑默认封面 / 游玩背景
+│  ├─ fonts/cmdysj.ttf       预览 HUD 字体
+│  └─ skins/                 note-skin 材质包目录
+├─ tools/                    开发辅助：测试音频 / 打击音效生成源码
+└─ release/                  直接双击 PhiraEditor.exe 运行
+   ├─ PhiraEditor.exe
+   ├─ audio_core.dll         音频解码，必须与 exe 同目录
+   ├─ default_picture.png
+   ├─ fonts/                 预览 HUD 字体
+   └─ skins/                 note-skin 材质包
+```
+
+## 界面
+
+- **顶栏**：新建、打开、导入音频、保存、另存为…、谱面信息、BPM、音频响度、打击音量、帮助。
+- **工具条**：播放 / 暂停、倍速 −/+、跟随开关、帧号输入框与前后跳转、当前拍数 / BPM / 帧数 / 时长。
+- **左栏**：判定线列表、新建线、复制线、删除线等。
+- **中间**：上半部分是实时预览（判定线、事件轨迹、音符与材质包贴图、游玩背景）；下半部分是时间轴（标尺、音符行、透明度 / X / Y / 旋转 / 流速五条事件行、横向滚动条）。
+- **右栏**：当前帧号、只读的选中音符 / 选中事件 / 判定线与事件层信息，以及“编辑属性”“添加 Tap / Drag / Flick / Hold”“复制 / 剪切 / 粘贴 / 克隆 / 删除”等操作按钮。
+- **状态栏**：就绪信息、缩放比例、常用快捷键提示、撤销 / 重做提示、音频信息。
+
+## 使用流程
+
+1. **打开 / 新建**：`Ctrl+O` 打开 `.pez` / `.zip` / `.json`（也支持拖入窗口）；`Ctrl+N` 新建。当前谱面有改动时，新建 / 打开 / 关闭都会先询问保存、放弃或取消。
+2. **导入音频**：`导入音频` 或拖入音频文件，后台解码，时间轴按音频时长铺满。
+3. **定位帧**：顶栏帧号框输入帧号回车，或用 `←/→`（±1 帧，`Shift` ±10 帧）、`↑/↓`（±5 秒）、`Home/End`、`PgUp/PgDn`、时间轴标尺点击 / 拖动、滚轮与 `Ctrl+滚轮`（`Ctrl+滚轮` 以鼠标光标所在时间为基准缩放，普通滚轮在时间轴内横向滚动）。打开谱面时时间轴初始缩放最多显示 100 拍（谱面不足 100 拍时显示全曲），按 `F` 可随时适应整窗。
+4. **添加音符**：按 `Q/W/E/R`（Tap/Drag/Flick/Hold）、点右栏按钮、时间轴音符行空白处 `Ctrl+左键`、预览区 `Ctrl+左键`（预填鼠标对应的 X；若遇冲突可 `Ctrl+双击`），都会打开添加音符弹窗。吸附默认关闭，音符速默认 1，Hold 默认时长 250 帧；新建判定线的默认流速事件值为 10。
+5. **编辑音符**：时间轴或预览区单击只选中，不直接拖动修改；双击音符、按 `Enter` 或点“编辑属性”打开音符属性弹窗，修改起始帧 / 尾帧 / X / 大小 / 透明度 / Y 偏移 / 音符速 / 上下方 / 假键 / 类型。
+6. **添加 / 编辑事件**：时间轴事件行空白处 `Ctrl+左键`，或按 `N`、点事件行行头 `＋` 打开事件弹窗；双击事件条或选中后按 `Enter` 打开属性弹窗。可编辑轨道、起止帧、起止值、缓动（1~29）、贝塞尔控制点、自定义曲线表达式，右侧实时预览变化曲线。
+7. **判定线与事件层**：左栏切换判定线，`T` 打开判定线属性；右栏可切换上/下一条线、复制 / 删除判定线、增删事件层。新判定线自动写入五条轨道的垫底事件。
+8. **预览播放**：空格从光标帧开始播放 / 暂停，`−/+` 调倍速（0.10×~4.00×），`A` 切换跟随。预览按 RPE / Phira 语义实时求值：29 种缓动、三次贝塞尔、自定义表达式、父线合成、流速积分、音符材质包与背景。
+9. **保存 / 另存**：
+   - `Ctrl+S` / “保存”按钮：若谱面文件尚未创建，则弹出另存为对话框并创建保存；已打开文件则原地保存（`.json` 写 JSON，`.pez` / `.zip` 原地重写谱面包）。
+   - “另存为…”按钮（没有快捷键）：把当前谱面另存为 `.pez` / `.zip` / `.json`；另存完成后仍停留在原打开的文件，不切换当前项目。
+   - 保存/另存的谱面包包含 `chart.json + info.yml + 音乐 + 封面 + 游玩背景`。
+10. **撤销 / 重做**：`Ctrl+Z` / `Ctrl+Y`（或 `Ctrl+Shift+Z`），底部提示会说明撤销或重做了什么操作。
+
+## 快捷键
+
+| 操作 | 按键 |
+|---|---|
+| 播放 / 暂停 | 空格 |
+| 光标 ±1 帧（Shift ±10 帧） | ← / → |
+| 光标 ±5 秒（Shift ±1 秒） | ↑ / ↓ |
+| 翻页 / 首尾 | PgUp / PgDn / Home / End |
+| 适应整窗 / 自动跟随 / 缩放 | F / A / `+` `-` |
+| 打开添加 Tap / Drag / Flick / Hold 弹窗 | Q / W / E / R |
+| 添加事件 / 谱面信息 / BPM / 判定线属性 | N / M / B / T |
+| 吸附开关（1/4 拍，默认关） | S |
+| 切换判定线 / 输入框间切换 | Tab（Shift 反向） |
+| 提交输入框 / 打开选中属性 / 删除选中 | Enter / Del |
+| 复制 / 剪切 / 粘贴 / 克隆 / 全选 | Ctrl+C / Ctrl+X / Ctrl+V / Ctrl+D / Ctrl+A |
+| 撤销 / 重做 | Ctrl+Z / Ctrl+Y（或 Ctrl+Shift+Z） |
+| 保存当前 / 打开 / 新建 | Ctrl+S / Ctrl+O / Ctrl+N |
+| 音频响度弹窗 | Ctrl+L |
+| 帮助 | F1 或 Ctrl+H |
+
+输入框处于编辑状态时会屏蔽页面级快捷键，不会误触发复制、保存或缩放。
+
+## 变化曲线
+
+事件在起止帧之间把值从 `s` 变到 `e`，归一化进度 `p ∈ [0,1]` 经曲线得到缓动进度 `amt = f(p)`，实际值为 `s + (e-s) * amt`。
+
+- **缓动**：`easingType` 1~29，包含线性、正弦、二次、三次、四次、五次、指数、圆形、回弹、弹性、弹跳及其缓入 / 缓出 / 缓入缓出组合。
+- **贝塞尔**：缓动填 `0` 即启用，三次贝塞尔固定起点 `(0,0)` 与终点 `(1,1)`，由控制点 `P1(x1,y1)`、`P2(x2,y2)` 决定形状；导出为 `bezier: 1` 与 `bezierPoints`，Phira / RPE 原生识别。
+- **自定义表达式**：事件弹窗的“曲线表达式”框留空即不用，填写后优先于缓动与贝塞尔。变量 `p`（也可写 `t`/`x`），支持 `+ - * / % ^`、括号、隐式乘法、比较、逻辑与三元表达式，常用数学函数如 `sin cos exp ln sqrt abs floor clamp smoothstep lerp if` 等。表达式以扩展字段 `expr` 导出，PhiraEditor 重新打开会读回；Phira / RPE 不识别该字段时按同事件的缓动 / 贝塞尔回退。
+
+事件弹窗右侧实时预览曲线：修改任一字段立刻重画，表达式有错时红字提示并阻止确定。时间轴事件条内也绘制曲线预览。
+
+## 谱面信息与格式兼容
+
+- **谱面信息**（`M`）：曲名、曲师、谱师、画师、等级、偏移，以及：
+  - **封面 `illustration`**：选曲页封面图；
+  - **游玩背景 `background`**：预览与游玩时判定线后的背景图。
+  未设置时两者都使用 `default_picture.png`（1×1 纯黑 PNG）。
+- **PEZ 包内容**：`chart.json`、`info.yml`、音乐文件、封面与游玩背景。`info.yml` 写 `illustration` 与 `background`，`chart.json` 的 `META.background` 也写背景文件名。
+- **RPE 版本字段**：`RPEVersion` 是 RPE 谱面 JSON 的格式版本标记，不是程序版本，也不需要用户填写；导出固定写 Phira 稳定识别的 `150`。
+- **导入兼容**：
+  - `.pez` / `.zip` 不要求固定内部文件名：`info.yml` 或 `info.txt` 的键名不区分大小写（`Song`、`Picture` 等旧写法也认），谱面、音乐、图片按声明名查找，找不到时按扩展名 / 常见文件名兜底。
+  - 同时支持 RPE `chart.json` 与旧版 Phigros 格式（如 `formatVersion: 3`、`notesAbove/notesBelow`、`[0,1]` 归一化移动坐标、1/32 拍时间、旧音符类型编号），导入后统一转换为编辑器内部模型。
+- **导出事件规范化**：导出 `chart.json` 时会把每条事件轨道整理成按起始拍递增、连续且不重叠的区间（保留用户事件，自动补全空档与尾部常量段），避免 Phira 因重叠事件导致判定线事件不生效。
+
+## 材质包（note-skin）
+
+材质包文件直接放在 `release\skins\` 下（也可放在其子目录中，启动时自动加载第一个可用材质包）；当前附带的是 Phigros 官方资源包（`click/drag/flick/hold`、对应 `*_mh` 高亮贴图、`hit_fx.png`、打击音效与 `info.yml`）。源码仓库中材质包存放在 `assets\skins\`，构建时同步到 `release\skins\`。
+
+- 文件：`click.png`、`drag.png`、`flick.png`、`hold.png`（必需），`*_mh.png`、`hit_fx.png`（可选），`info.yml`，以及可选的 `click / drag / flick` 打击音效。
+- `info.yml` 支持 `name / author / holdAtlas [尾段像素行数, 头段像素行数] / holdAtlasMH / hitFx [列, 行] / hitFxDuration / hitFxScale / hitFxRotate / hitFxTinted / hideParticles / colorPerfect / holdKeepHead` 等字段。
+- 渲染：预览场景（游玩背景、判定线、全部音符、Hold 三段、命中帧动画与四向粒子）由 Direct3D 11（GPU）离屏合成后整帧贴入窗口，CPU 只负责文字 HUD 与时间轴；D3D11 不可用时自动回退原 GDI+ 绘制。预览右下角会显示当前后端（`D3D11 GPU` / `D3D11 WARP` / `GDI+`）。背景在 GPU 端做 cover 裁切并以约 0.36 的亮度压暗。普通音符与 Flick 保持原图宽高比；同时音符（同一时刻有多个音符）使用官方包 `*_mh.png` 高亮贴图并按 `click_mh/click` 宽度比放大；Hold 贴图为竖向长条，头尾按像素比例等比绘制，中段沿上下方向拉伸、不横向拉伸，未到点击时刻也完整显示整条 Hold。
+- 背景：谱面只有一张图片时，该图作为封面 `illustration`；预览/游玩的背景取封面图居中裁切后模糊并压暗铺满预览区（与 Phira 实际画面一致）。
+- 预览 HUD：位置、字号、字体对齐 RPE Next 的 `game-ui`（随窗口缩放，逻辑画布 1350×759.375）：右上角为分数（逻辑字号 49，右/上对齐）与其下方准确率；上方居中为连击数字（逻辑字号 67，居中）及小写 `combo` 标签（逻辑字号 35），连击数不足 3 时隐藏。使用与 RPE 相同的 `cmdysj`（RPEGame）字体，文件位于 `release\fonts\cmdysj.ttf`。预览无判定输入，按已到达判定线的非假音符累计（全部 Perfect）。
+- 命中特效：按 RePhiEdit Next 的 `drawHit` / `hitParticles` 实现：普通音符在命中时刻播放 `hit_fx.png` 帧动画（`info.yml` 的 `hitFx` 切帧，默认 0.5 秒，按 `hitFxTint / colorPerfect` 着色）并溅出 4 个方形粒子；Hold 在按住期间每 1/6 秒在头部生成一次命中脉冲。播放或 seek 时只显示该时刻之后产生的命中，暂停即清空；假键不产生特效。
+
+## 导出与求值语义
+
+- 事件轨：对齐 Re:PhiEdit Next / Phira：每个事件层取 `start <= t` 的最后一个事件，早于首个事件时取首个事件的起始值，越过事件结束后保持终值直到下一个事件开始；同类型事件跨事件层逐层求和；支持 29 种缓动、三次贝塞尔、自定义表达式，`easingLeft/easingRight` 为整条缓动曲线的归一化子段。
+- 判定线：没有事件的轨道按 0 求值；同一时间一次算出全部判定线状态；子线只有在 `rotateWithFather` 为真时继承父线旋转。
+- 流速：按事件轨积分得到滚动距离（`距离 = 积分 × 120`），音符纵向位置按当前流速与音符速度计算；Hold 头部在按住期间贴在判定线，尾段按结束帧滚动距离绘制；`isCover=1` 且非零速的音符越过判定线后不再显示。
+- 父线：子线本地坐标先按 `positionScale` 适配，再按父线旋转的逆变换与父线位置合成。
+- 坐标：16:9 预览使用 1350×759.375 逻辑画布与 `positionScale = (1, 0.84375)`，与 Re:PhiEdit Next 预览一致。
+- 时间与偏移：对齐 Re:PhiEdit Next / Phira：`音乐时间 = 谱面时间 + META.offset / 1000`（负偏移表示谱面整体比音乐提前，正偏移表示谱面整体比音乐延后）。预览、时间轴、打击音效与导出都使用同一换算。
+- 旧版 Phigros 格式（formatVersion 3）导入：流速乘 4.5、旋转取负、移动坐标由 `[0,1]` 映射到 RPE 坐标、Hold 音符速度固定为 1 等，均按 RPE Next 的转换规则处理。
+
+## 编译与更新
+
+环境：Windows 10/11、PowerShell，以及 MinGW-w64 / TDM-GCC 的 `g++`（C++11）。
+
+```bat
+build.bat
+```
+
+脚本使用 TDM-GCC 4.9.2（C++11，`-O3`，`-municode -mwindows`）编译 `src\` 下的 14 个源文件，输出 `release\PhiraEditor.exe`，并把 `third_party\audio_core\audio_core.dll`、`assets\default_picture.png`、`assets\fonts\`、`assets\skins\` 同步到 `release\`。构建前请先关闭正在运行的 `PhiraEditor.exe`。
+
+修改源码、构建、验证与发布到 GitHub 的完整流程见 [UPDATE.md](UPDATE.md)。
+
+## 许可证
+
+本项目原创代码、构建脚本与文档以 MIT 许可证开源，详见 [LICENSE](LICENSE)。`assets/skins/`（Phigros 官方资源包）、`assets/fonts/cmdysj.ttf` 与 `third_party/` 中的第三方组件不适用 MIT 许可证，具体见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
