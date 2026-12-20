@@ -7,8 +7,9 @@ Windows 桌面端的 **Phigros / RPE 谱面编辑器**（C++11 · Win32 · Direc
 ## 下载与更新
 
 - 直接使用：打开 [最新 Release](https://github.com/scube2/PhiraEditor/releases/latest)，下载 `PhiraEditor-win64.zip`，解压后运行 `PhiraEditor.exe`（需保留同目录的 `audio_core.dll`、`default_picture.png`、`fonts\`、`skins\`）。
+- 固定最新版直链：`https://github.com/scube2/PhiraEditor/releases/latest/download/PhiraEditor-win64.zip`。
 - 更新：下载最新 Release 压缩包，解压并覆盖旧文件即可，不需要自行编译。
-- 源码位于 `src\`，已编译程序位于 `release\`。
+- 仓库内只放源码（`src\`）、已编译程序与运行资源（`release\`）、README、许可证与构建脚本；每次更新的压缩包上传到 GitHub Releases，不提交进仓库。
 
 ## 核心约定
 
@@ -146,11 +147,12 @@ PhiraEditor/
 - 时间与偏移：对齐 Re:PhiEdit Next / Phira：`音乐时间 = 谱面时间 + META.offset / 1000`（负偏移表示谱面整体比音乐提前，正偏移表示谱面整体比音乐延后）。预览、时间轴、打击音效与导出都使用同一换算。
 - 旧版 Phigros 格式（formatVersion 3）导入：流速乘 4.5、旋转取负、移动坐标由 `[0,1]` 映射到 RPE 坐标、Hold 音符速度固定为 1 等，均按 RPE Next 的转换规则处理。
 
-## 编译与更新
+## 运行与编译环境
 
-运行环境：Windows 7 SP1 及以上（推荐 Windows 10 / 11）。界面使用 GDI+，预览优先使用 Direct3D 11（运行时动态加载）；系统缺少 D3D11 或 D3DCompiler 时自动回退 GDI+ 绘制。
+- 运行环境：Windows 7 SP1 及以上（推荐 Windows 10 / 11）。界面使用 GDI+，预览优先使用 Direct3D 11（运行时动态加载）；系统缺少 D3D11 或 D3DCompiler 时自动回退 GDI+ 绘制。
+- 编译环境：Windows + PowerShell，以及 MinGW-w64 / TDM-GCC 的 `g++`（C++11）。
 
-编译环境：Windows + PowerShell，以及 MinGW-w64 / TDM-GCC 的 `g++`（C++11）。
+## 编译
 
 ```bat
 build.bat
@@ -158,7 +160,20 @@ build.bat
 
 脚本使用 TDM-GCC 4.9.2（C++11，`-O3`，`-municode -mwindows`）编译 `src\` 下的 14 个源文件，输出 `release\PhiraEditor.exe`，并把 `third_party\audio_core\audio_core.dll`、`assets\default_picture.png`、`assets\fonts\`、`assets\skins\` 同步到 `release\`。构建前请先关闭正在运行的 `PhiraEditor.exe`。
 
-发布更新：运行 `build.bat` 重新生成 `release\` 下的程序与资源，把 `release\` 中的全部内容连同 `README.md`、`LICENSE`、`THIRD_PARTY_NOTICES.md` 打包为 `PhiraEditor-win64.zip`，然后在 GitHub 仓库的 **Releases → Create a new release** 中上传该压缩包并发布即可。
+## 发布更新（维护者）
+
+仓库中只保留源码、编译好的程序和运行资源，以及必要说明文档；新的可执行包通过 GitHub Releases 分发。每次更新按以下流程操作：
+
+1. 修改源码或资源后运行 `build.bat`，重新生成 `release\` 下的程序与资源。
+2. 把 `release\` 中的全部内容（`PhiraEditor.exe`、`audio_core.dll`、`default_picture.png`、`fonts\`、`skins\`）连同 `README.md`、`LICENSE`、`THIRD_PARTY_NOTICES.md` 一起压缩为 `PhiraEditor-win64.zip`，压缩包内不要多套一层文件夹。
+3. 提交并推送源码、README、资源与新的 `release\` 文件：
+   ```bat
+   git add .
+   git commit -m "更新说明"
+   git push
+   ```
+4. 打开 GitHub 仓库右侧的 **Releases → Create a new release**：Tag 填一个日期（例如 `2026.12.20`），Title 填 `PhiraEditor`，把 `PhiraEditor-win64.zip` 拖入 **Attach binaries**，勾选 **Set as the latest release**，然后点击 **Publish release**。
+5. 以后每次都把附件命名为 `PhiraEditor-win64.zip`；固定直链 `https://github.com/scube2/PhiraEditor/releases/latest/download/PhiraEditor-win64.zip` 会自动指向最新一次发布的压缩包。右侧的 **Packages** 用于 npm / Docker 等包管理，本项目不使用，保持 `No packages published` 即可。
 
 ## 许可证
 
