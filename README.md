@@ -4,6 +4,12 @@
 
 Windows 桌面端的 **Phigros / RPE 谱面编辑器**（C++11 · Win32 · Direct3D 11 预览渲染 + GDI+ 界面）。面向需要按精确帧号编辑谱面的场景，支持多判定线、事件层、材质包预览与打击音效。
 
+## 下载与更新
+
+- 直接使用：打开 [最新 Release](https://github.com/scube2/PhiraEditor/releases/latest)，下载 `PhiraEditor-win64.zip`，解压后运行 `PhiraEditor.exe`（需保留同目录的 `audio_core.dll`、`default_picture.png`、`fonts\`、`skins\`）。
+- 更新：下载最新 Release 压缩包，解压并覆盖旧文件即可，不需要自行编译。
+- 源码位于 `src\`，已编译程序位于 `release\`。
+
 ## 核心约定
 
 - **1 帧 = 1 ms（固定不可调）**。时间轴、光标、音符与事件的时间都按帧号输入和显示；有音频时总帧数等于音频时长，谱面与音频同起同止。
@@ -17,7 +23,8 @@ Windows 桌面端的 **Phigros / RPE 谱面编辑器**（C++11 · Win32 · Direc
 ```text
 PhiraEditor/
 ├─ README.md                 项目说明
-├─ UPDATE.md                 更新方式说明（修改源码/资源、构建、发布流程）
+├─ LICENSE                   MIT 许可证
+├─ THIRD_PARTY_NOTICES.md    第三方组件与素材说明
 ├─ build.bat / build.ps1     一键编译并同步资源到 release/
 ├─ src/
 │  ├─ main.cpp               入口、窗口过程、双缓冲、禁用输入法
@@ -149,7 +156,7 @@ build.bat
 
 脚本使用 TDM-GCC 4.9.2（C++11，`-O3`，`-municode -mwindows`）编译 `src\` 下的 14 个源文件，输出 `release\PhiraEditor.exe`，并把 `third_party\audio_core\audio_core.dll`、`assets\default_picture.png`、`assets\fonts\`、`assets\skins\` 同步到 `release\`。构建前请先关闭正在运行的 `PhiraEditor.exe`。
 
-修改源码、构建、验证与发布到 GitHub 的完整流程见 [UPDATE.md](UPDATE.md)。
+发布更新：运行 `build.bat` 重新生成 `release\` 下的程序与资源，把 `release\` 中的全部内容连同 `README.md`、`LICENSE`、`THIRD_PARTY_NOTICES.md` 打包为 `PhiraEditor-win64.zip`，然后在 GitHub 仓库的 **Releases → Create a new release** 中上传该压缩包并发布即可。
 
 ## 许可证
 
