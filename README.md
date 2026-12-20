@@ -11,6 +11,10 @@ Windows 桌面端的 **Phigros / RPE 谱面编辑器**（C++11 · Win32 · Direc
 - 更新：下载最新 Release 压缩包，解压并覆盖旧文件即可，不需要自行编译。
 - 仓库内只放源码（`src\`）、已编译程序与运行资源（`release\`）、README、许可证与构建脚本；每次更新的压缩包上传到 GitHub Releases，不提交进仓库。
 
+## 推荐搭配
+
+建议与同作者的 [audio_analyzer](https://github.com/scube2/audio_analyzer) 一起使用：先用 audio_analyzer 分析歌曲节奏与响度、调整音量或裁剪音频，再把处理后的音频导入 PhiraEditor 制作谱面。两个程序相互独立，单独运行也可以。
+
 ## 核心约定
 
 - **1 帧 = 1 ms（固定不可调）**。时间轴、光标、音符与事件的时间都按帧号输入和显示；有音频时总帧数等于音频时长，谱面与音频同起同止。
