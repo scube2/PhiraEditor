@@ -1,6 +1,6 @@
 # PhiraEditor
 
-> **简介（100 字以内）**：Windows 端 Phigros/RPE 谱面编辑器：1 帧=1 ms 精确编辑多判定线、事件与音符，支持 PEZ/ZIP/JSON、材质包、打击音效与 Direct3D 11 预览。
+> **简介**：Windows 端 Phigros/RPE 谱面编辑器：1 帧=1 ms 精确编辑多判定线、事件与音符，支持 PEZ/ZIP/JSON、材质包、打击音效与 Direct3D 11 预览。
 
 Windows 桌面端的 **Phigros / RPE 谱面编辑器**（C++11 · Win32 · Direct3D 11 预览渲染 + GDI+ 界面）。面向需要按精确帧号编辑谱面的场景，支持多判定线、事件层、材质包预览与打击音效。
 
