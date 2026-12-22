@@ -41,7 +41,8 @@ struct Field {
     RECT r;
     int mode;          // BM_INT / BM_DOT / BM_TEXT
     bool allowMinus;
-    Field() : r(), mode(BM_INT), allowMinus(false) { memset(&r, 0, sizeof(r)); }
+    bool visible;      // false 时该行不布局、不绘制（事件对话框按曲线方式折叠）
+    Field() : r(), mode(BM_INT), allowMinus(false), visible(true) { memset(&r, 0, sizeof(r)); }
 };
 
 // 模态框种类
@@ -49,18 +50,20 @@ enum ModalKind {
     M_NONE = 0,
     M_NOTE_ADD, M_NOTE_EDIT,
     M_EVENT_ADD, M_EVENT_EDIT,
+    M_EVPOINTS,
     M_LINE,
     M_META,
     M_BPM,
     M_LOUD,
     M_HITVOL,
+    M_FIT,
     M_HELP
 };
 
 // 普通按钮 ID
 enum BtnId {
     B_NEW = 1, B_OPEN, B_AUDIO, B_SAVEJ, B_SAVEASJ, B_PEZ, B_META, B_BPM, B_HELP,
-    B_HITVOL,
+    B_HITVOL, B_FIT,
     B_PLAY, B_SPDN, B_SPDP, B_FOLLOW,
     B_LINE_PREV, B_LINE_NEXT, B_LINE_ADD, B_LINE_DUP, B_LINE_DEL, B_LINE_PROP, B_LINE_COPYNOTES,
     B_LAYER_PREV, B_LAYER_NEXT, B_LAYER_ADD, B_LAYER_DEL,
@@ -78,7 +81,10 @@ enum BtnId {
     B_BPM_ADD = 530, B_BPM_DEL0 = 540, B_BPM_AUTO = 560,   // 540 + row
     B_FRAME_BOX_DEC = 570, B_FRAME_BOX_INC = 571,
     B_META_COVER = 580, B_META_BG = 581, B_META_COVER_DEF = 582, B_META_BG_DEF = 583,
-    B_LOUD = 590, B_LOUD_CUR = 591, B_LOUD_ALL = 592
+    B_LOUD = 590, B_LOUD_CUR = 591, B_LOUD_ALL = 592,
+    B_CURVE_EASE = 600, B_CURVE_EXPR = 601, B_CURVE_POINTS = 602, B_EV_PT_EDIT = 603,
+    B_PT_DEL_SEL = 604,
+    B_PT_ADD = 610, B_PT_DEL0 = 620, B_PT_POLY = 640, B_PT_LINE = 641
 };
 
 // 输入框逻辑 ID（1..999 主界面，1000+ 为模态框字段）
@@ -111,6 +117,13 @@ struct UndoEntry {
     UndoEntry() : fpA(0), fpB(0), hasAudio(false), aStart(0), aEnd(0), audioFpA(0), audioFpB(0) {}
 };
 
+struct PtSnapshot {
+    std::vector<CurvePoint> pts;
+    int interp;
+    int sel;
+    PtSnapshot() : interp(1), sel(-1) {}
+};
+
 struct App {
     HWND hwnd;
     int W, H;
@@ -140,6 +153,7 @@ struct App {
     bool playing;
     double playSpeed;
     double hitVolume;                     // 预览打击音效音量倍率（0.0=静音，1.0=100%）
+    double fitTolPct;                     // 导出时自定义曲线拟合误差上限（百分比，默认 0.5%）
     bool follow;
     double playTime;
     double lastHitAudio;
@@ -175,7 +189,22 @@ struct App {
     int modalInt;
     bool editingNote, editingEv;
     Note editingNoteTmp;
-    Ev editingEvTmp;
+    Ev editingEvTmp;              // 事件对话框草稿（添加/编辑、切换曲线方式、进入点曲线窗口都围绕它）
+    std::vector<CurvePoint> ptEdit;   // 点描述曲线窗口的中间点草稿（x,y 为 0~1）
+    int ptInterp;                 // 0 多项式 / 1 折线（默认折线）
+    int ptSel;                    // 点曲线窗口：当前选中的中间点下标，-1 = 无
+    bool ptAddMode;               // 点曲线窗口：“添加点”按钮是否处于开启状态
+    bool ptCtrlHold;              // 点曲线窗口：Ctrl+左键进入的连续加点状态（松开 Ctrl 自动退出）
+    bool ptDrag;                  // 是否正在拖拽中间点
+    bool ptDragChanged;           // 本次拖拽是否真的移动过点（决定是否写入撤销历史）
+    PtSnapshot ptDragSnap;        // 拖拽开始前的点曲线快照
+    std::vector<PtSnapshot> ptUndo, ptRedo;   // 点曲线窗口内部的撤销 / 重做栈
+    int ptDragIdx;                // 正在拖拽的中间点下标
+    double ptDragOffX, ptDragOffY; // 抓取偏移（归一化坐标）
+    RECT rcPtPrev;                // 点曲线窗口的正方形预览区（可鼠标选点 / 拖点 / 加点）
+    double evPrevYMin;            // 事件对话框曲线预览：纵轴视图下界（1.0 = 100%，滚轮上下平移）
+    double ptPrevYMin;            // 点曲线窗口预览：纵轴视图下界（1.0 = 100%，滚轮上下平移）
+    int evReturnEdit;             // 从点曲线窗口返回时是否编辑已有事件（0 添加 / 1 编辑）
     std::vector<BpmEntry> bpmEdit;
     // v18：谱面信息对话框中的“封面 illustration / 游玩背景 background”暂存（取消对话框时丢弃）
     std::wstring metaCoverPath, metaCoverName, metaBgPath, metaBgName;
@@ -312,6 +341,7 @@ void CmdImportAudio();
 void CmdSave();                // Ctrl+S：保存当前（未创建则创建并保存）
 void CmdSaveAs();              // “另存为…”按钮：另存为 .pez / .zip / .json（不改当前打开文件）
 void CmdOpenHitVolumeDialog(); // 顶栏“打击音量”：调整预览打击音效音量
+void CmdOpenFitDialog();       // 顶栏“拟合精度”：调整导出曲线拆段误差上限
 bool ConfirmDiscardOrSave();   // v17：当前谱面有未保存修改时询问 保存/不保存/取消；返回 false = 取消后续操作
 void CmdAddLine();
 void CmdDuplicateLine();
@@ -341,9 +371,15 @@ void ModalCancel();
 void ModalDelete();
 void ModalClickBtn(int id);
 void ModalTabField(int delta);
+void UpdateEvFieldVisibility();       // 事件对话框：按曲线方式/缓动值显示或隐藏贝塞尔、表达式行
+void OpenEventDialogFromDraft();       // 用 g.editingEvTmp 重新打开事件对话框（点曲线窗口返回时用）
+bool ParseBezierPacked(const std::wstring& s, float out[4]);   // 解析 “x1, y1, x2, y2”
+void CurvePlotRectFor(const RECT& rc, RECT* out);              // 变化曲线预览：在 rc 内取正方形绘图区
+void SyncPtFieldsToDraft();                                    // 点曲线窗口：把右侧选中点 X/Y 输入框同步回 g.ptEdit
 
 // 输入
 void OnKeyDown(WPARAM vk, bool shift, bool ctrl);
+void OnKeyUp(WPARAM vk);
 void OnChar(wchar_t ch);
 void OnLButtonDown(POINT pt);
 void OnLButtonUp(POINT pt);

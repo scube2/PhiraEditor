@@ -1,7 +1,9 @@
 // ============================================================================
-//  chart.cpp — RPE 谱面模型读写（chart.json / info.yml）
+//  chart.cpp — Phira 谱面模型读写（chart.json / info.yml；字段沿用 RPE 约定，兼容旧版 Phigros 导入）
 // ============================================================================
 #include "chart.h"
+#include "eval.h"
+#include <functional>
 
 // ---------------------------------------------------------------- 工具
 const wchar_t* TrackName(int track) {
@@ -26,6 +28,11 @@ std::wstring NoteTypeName(int type) {
 }
 
 std::wstring EvDesc(const Ev& ev) {
+    if (ev.curve == CM_POINTS)
+        return WFormat(L"%.10g→%.10g 点描述(%d点/%s) @拍%.6g–%.6g", ev.s, ev.e, (int)ev.cpts.size() + 2,
+                       ev.pointInterp ? L"折线" : L"多项式", ev.start, ev.end);
+    if (ev.curve == CM_EXPR)
+        return WFormat(L"%.10g→%.10g 表达式 @拍%.6g–%.6g", ev.s, ev.e, ev.start, ev.end);
     return WFormat(L"%.10g→%.10g 缓动%d @拍%.6g–%.6g", ev.s, ev.e, ev.easing, ev.start, ev.end);
 }
 
@@ -115,11 +122,19 @@ static Ev MakeConstEv(double a, double b, double v) {
     Ev e; e.start = a; e.end = b; e.s = v; e.e = v; e.easing = 1;
     return e;
 }
-static double EvalEvLinearForCut(const Ev& e, double t) {
-    if (e.end <= e.start || fabs(e.e - e.s) < 1e-12) return (e.end <= e.start) ? e.e : e.s;
+static double EvalEvCurveAtBeat(const Ev& e, double t) {
+    if (e.end <= e.start) return e.e;
     double p = (t - e.start) / (e.end - e.start);
     if (p < 0) p = 0; if (p > 1) p = 1;
-    return e.s + (e.e - e.s) * p;
+    ExprProgram pr;
+    const ExprProgram* ppr = nullptr;
+    if (e.curve == CM_EXPR && !e.expr.empty() && CompileExpr(e.expr, pr) && pr.ok) ppr = &pr;
+    double amt = CurveProgress(p, e.easing, e.bez, e.bz, ppr, e.curve, e.pointInterp, &e.cpts);
+    return e.s + (e.e - e.s) * amt;
+}
+static double EvalEvLinearForCut(const Ev& e, double t) {
+    if (e.end <= e.start || fabs(e.e - e.s) < 1e-12) return (e.end <= e.start) ? e.e : e.s;
+    return EvalEvCurveAtBeat(e, t);
 }
 static void NormalizeTrackForExport(const std::vector<Ev>& in, std::vector<Ev>& out) {
     out.clear();
@@ -172,27 +187,141 @@ static void NormalizeTrackForExport(const std::vector<Ev>& in, std::vector<Ev>& 
     if (out.empty()) out.push_back(MakeConstEv(0.0, kEnd, uniq[0].e));
 }
 
-// ---------------------------------------------------------------- chart.json 写出
-static Json EvToJson(const Ev& ev) {
+// ---------------------------------------------------------------- Phira 谱面 chart.json 写出
+static Json EvToJson(const Ev& ev, int track) {
     Json o = Json::Obj();
     o.Set(L"startTime", JsonOfBeat(ev.start));
     o.Set(L"endTime", JsonOfBeat(ev.end));
     o.Set(L"start", Json::Num(ev.s));
     o.Set(L"end", Json::Num(ev.e));
-    o.Set(L"easingType", Json::Int(ev.easing));
+    int easing = ev.easing;
+    if (easing < 1) easing = 1;
+    if (easing > 29) easing = 29;
+    o.Set(L"easingType", Json::Int(easing));
     o.Set(L"easingLeft", Json::Num(ev.easeL));
     o.Set(L"easingRight", Json::Num(ev.easeR));
     o.Set(L"linkgroup", Json::Int(0));
-    if (ev.bez) {
-        o.Set(L"bezier", Json::Int(1));
-        Json bp = Json::Arr();
-        for (int i = 0; i < 4; i++) bp.Push(Json::Num(ev.bz[i]));
-        o.Set(L"bezierPoints", bp);
+    // 标准事件：非流速事件写 bezier / bezierPoints；流速事件按 Phira 标准不写贝塞尔字段
+    if (track != TR_SPEED) {
+        if (ev.bez) {
+            o.Set(L"bezier", Json::Int(1));
+            Json bp = Json::Arr();
+            for (int i = 0; i < 4; i++) bp.Push(Json::Num(ev.bz[i]));
+            o.Set(L"bezierPoints", bp);
+        } else {
+            o.Set(L"bezier", Json::Int(0));
+            Json bp = Json::Arr();
+            for (int i = 0; i < 4; i++) bp.Push(Json::Num(0.0));
+            o.Set(L"bezierPoints", bp);
+        }
     }
-    // v14：自定义变化曲线表达式存成扩展字段 "expr"（RPE / Phira 不认这个字段时会忽略它，
-    // 按上面的 easingType / bezier 回退；PhiraEditor 重新打开时优先用 expr）
-    if (!ev.expr.empty()) o.Set(L"expr", Json::Str(ev.expr));
+    // 注意：这里不写 curveMode / expr / curvePoints / curveInterp 等任何私有扩展字段。
+    // 表达式 / 点描述在 ChartToJson 中已烘焙成多段标准线性事件（easingType=1）。
     return o;
+}
+
+// ---- 导出拟合：把 PEr 自定义曲线烘焙成 Phira 能识别的标准线性事件 ----
+static double SafeCurveProgress(const Ev& e, double p, const ExprProgram* ppr) {
+    if (p < 0) p = 0; if (p > 1) p = 1;
+    double amt = CurveProgress(p, e.easing, e.bez, e.bz, ppr, e.curve, e.pointInterp, &e.cpts);
+    if (!(amt == amt) || amt > 1e6 || amt < -1e6) amt = p;   // 数值爆炸时退化为线性，保证导出合法
+    return amt;
+}
+
+static Ev MakeStdLinEv(long long ta, long long tb, double va, double vb) {
+    Ev r;
+    r.start = (double)ta / 9600.0;
+    r.end = (double)tb / 9600.0;
+    r.s = va; r.e = vb;
+    r.curve = CM_EASE;
+    r.easing = 1;
+    r.bez = false;
+    r.easeL = 0.0; r.easeR = 1.0;
+    r.pointInterp = 1;
+    return r;
+}
+
+static long long TickOfBeat(double b) {
+    if (b < 0) b = 0;
+    return (long long)floor(b * 9600.0 + 0.5);
+}
+
+static void BakeEventToStandard(const Ev& e, int track, double fitTolPct, std::vector<Ev>& out) {
+    bool needBake = (e.curve != CM_EASE) || (track == TR_SPEED && e.bez);
+    if (!needBake) {
+        Ev s = e;
+        s.curve = CM_EASE;
+        if (track == TR_SPEED) s.bez = false;   // 流速事件标准不支持贝塞尔
+        out.push_back(s);
+        return;
+    }
+    long long t0 = TickOfBeat(e.start), t1 = TickOfBeat(e.end);
+    if (t1 <= t0) {
+        Ev s = e;
+        s.curve = CM_EASE; s.easing = 1; s.bez = false; s.easeL = 0.0; s.easeR = 1.0;
+        out.push_back(s);
+        return;
+    }
+    ExprProgram pr;
+    const ExprProgram* ppr = nullptr;
+    if (e.curve == CM_EXPR && !e.expr.empty() && CompileExpr(e.expr, pr) && pr.ok) ppr = &pr;
+    auto F = [&](double p) -> double { return SafeCurveProgress(e, p, ppr); };
+    auto pOfTick = [&](long long t) -> double {
+        return (double)(t - t0) / (double)(t1 - t0);
+    };
+    auto ValueAt = [&](long long t) -> double {
+        return e.s + (e.e - e.s) * F(pOfTick(t));
+    };
+    std::vector<long long> cuts;
+    cuts.push_back(t0);
+    if (e.curve == CM_POINTS && e.pointInterp == 1) {
+        // 折线点描述：按原始折点精确拆段（只受 1/9600 拍量化影响）
+        std::vector<CurvePoint> sp = e.cpts;
+        std::stable_sort(sp.begin(), sp.end(), [](const CurvePoint& a, const CurvePoint& b) { return a.x < b.x; });
+        for (size_t i = 0; i < sp.size(); i++) {
+            double x = sp[i].x;
+            if (x <= 0.0 || x >= 1.0) continue;
+            long long tt = t0 + (long long)floor((double)(t1 - t0) * x + 0.5);
+            if (tt > cuts.back() && tt < t1) cuts.push_back(tt);
+        }
+        cuts.push_back(t1);
+    } else {
+        double tol = ClampD(fitTolPct, 0.01, 10.0) / 100.0;   // 进度误差上限（0~1 比例）
+        const int kMaxSeg = 512;
+        int segCount = 0;
+        std::function<void(long long, long long, double, double, int)> rec;
+        rec = [&](long long a, long long b, double fa, double fb, int depth) {
+            if (segCount >= kMaxSeg || depth >= 24 || b - a <= 1) {
+                cuts.push_back(b); segCount++; return;
+            }
+            long long m = a + (b - a) / 2;
+            if (m <= a) { cuts.push_back(b); segCount++; return; }
+            long long q1 = a + (b - a) / 4, q3 = b - (b - a) / 4;
+            double fm = F(pOfTick(m)), f1 = F(pOfTick(q1)), f3 = F(pOfTick(q3));
+            double em = fabs(fm - 0.5 * (fa + fb));
+            double e1 = fabs(f1 - (0.75 * fa + 0.25 * fb));
+            double e3 = fabs(f3 - (0.25 * fa + 0.75 * fb));
+            double err = em > e1 ? em : e1;
+            if (e3 > err) err = e3;
+            if (err <= tol) { cuts.push_back(b); segCount++; return; }
+            rec(a, m, fa, fm, depth + 1);
+            rec(m, b, fm, fb, depth + 1);
+        };
+        double fA = F(0.0), fB = F(1.0);
+        rec(t0, t1, fA, fB, 0);
+        if (cuts.empty() || cuts.back() < t1) cuts.push_back(t1);
+    }
+    size_t baseSize = out.size();
+    for (size_t i = 0; i + 1 < cuts.size(); i++) {
+        long long a = cuts[i], b = cuts[i + 1];
+        if (b <= a) continue;
+        out.push_back(MakeStdLinEv(a, b, ValueAt(a), ValueAt(b)));
+    }
+    if (out.size() == baseSize) {
+        Ev s = e;
+        s.curve = CM_EASE; s.easing = 1; s.bez = false; s.easeL = 0.0; s.easeR = 1.0;
+        out.push_back(s);
+    }
 }
 
 static Json NoteToJson(const Note& n) {
@@ -211,7 +340,7 @@ static Json NoteToJson(const Note& n) {
     return o;
 }
 
-Json ChartToJson(const Chart& c) {
+Json ChartToJson(const Chart& c, double fitTolPct) {
     Json root = Json::Obj();
     Json meta = Json::Obj();
     meta.Set(L"RPEVersion", Json::Int(c.rpeVersion));
@@ -255,7 +384,9 @@ Json ChartToJson(const Chart& c) {
                 Json arr = Json::Arr();
                 std::vector<Ev> tmp;
                 NormalizeTrackForExport(ly.tr[t], tmp);
-                for (size_t i = 0; i < tmp.size(); i++) arr.Push(EvToJson(tmp[i]));
+                std::vector<Ev> baked;
+                for (size_t i = 0; i < tmp.size(); i++) BakeEventToStandard(tmp[i], t, fitTolPct, baked);
+                for (size_t i = 0; i < baked.size(); i++) arr.Push(EvToJson(baked[i], t));
                 lj.Set(kN[t], arr);
             }
             layers.Push(lj);
@@ -312,20 +443,42 @@ static void ParseEvents(const Json* arr, std::vector<Ev>& out) {
         if (ev.easeR > 1) ev.easeR = 1;
         if (ev.easeR <= ev.easeL) { ev.easeL = 0.0; ev.easeR = 1.0; }
         const Json* ex = e.Get(L"expr");
-        if (ex && ex->type == Json::STR) ev.expr = ex->str;      // v14：自定义变化曲线表达式
+        if (ex && ex->type == Json::STR) ev.expr = ex->str;
+        // curveMode 缺省按旧文件推断：有点 → 点描述；有表达式 → 表达式；否则内置缓动
+        ev.curve = CM_EASE;
+        if (!ev.expr.empty()) ev.curve = CM_EXPR;
+        const Json* cm = e.Get(L"curveMode");
+        if (cm && cm->type == Json::NUM) ev.curve = ClampI((int)llround(cm->num), 0, 2);
+        const Json* cpts = e.Get(L"curvePoints");
+        if (cpts && cpts->type == Json::ARR) {
+            ev.curve = CM_POINTS;
+            ev.pointInterp = (IntOf(e.Get(L"curveInterp"), 1) != 0) ? 1 : 0;
+            ev.cpts.clear();
+            for (size_t k = 0; k < cpts->arr.size(); k++) {
+                const Json& pt = cpts->arr[k];
+                if (pt.type != Json::ARR || pt.arr.size() < 2) continue;
+                double x = pt.arr[0].NumOr(0) / 100.0, y = pt.arr[1].NumOr(0) / 100.0;
+                if (x <= 0) x = 1e-4;
+                if (x >= 1) x = 1.0 - 1e-4;
+                if (y < 0) y = 0;
+                if (y > 1) y = 1;
+                ev.cpts.push_back(CurvePoint(x, y));
+            }
+            std::stable_sort(ev.cpts.begin(), ev.cpts.end(), [](const CurvePoint& a, const CurvePoint& b) { return a.x < b.x; });
+        }
         out.push_back(ev);
     }
     SortEv(out);
 }
 
-// ---- 兼容旧版 Phigros 谱面（formatVersion 3 / 1，info.txt 里常见 Chart_IN.json） ----
-// 旧格式与 RPE 的差异：
-//   1) 时间单位是 1/32 拍（T = 1.875/bpm 秒），RPE 用拍；
-//   2) 音符 type：1 Tap / 2 Drag / 3 Hold / 4 Flick，RPE 是 1 Tap / 2 Hold / 3 Flick / 4 Drag；
-//   3) positionX 乘 1350/18 = 75 得到 RPE 的 ±675 坐标；
+// ---- 兼容旧版 Phigros 谱面（formatVersion 3 / 1，info.txt 里常见 Chart_IN.json），导入为 Phira 谱面 ----
+// 旧版 Phigros 格式与 Phira 谱面的差异（Phira 字段约定沿用 RPE）：
+//   1) 时间单位是 1/32 拍（T = 1.875/bpm 秒），Phira 用拍；
+//   2) 音符 type：1 Tap / 2 Drag / 3 Hold / 4 Flick，Phira 是 1 Tap / 2 Hold / 3 Flick / 4 Drag；
+//   3) positionX 乘 1350/18 = 75 得到 Phira 的 ±675 坐标；
 //   4) 判定线移动事件 v3 用 [0,1] 归一化坐标（x=start/end，y=start2/end2），v1 用 x*1000+y；
-//      RPE 坐标是屏幕居中：X = (x-0.5)*1350，Y = (y-0.5)*900；
-//   5) 透明度事件取值 0..1，RPE 用 0..255；旋转与流速单位相同；
+//      Phira / RPE 坐标是屏幕居中：X = (x-0.5)*1350，Y = (y-0.5)*900；
+//   5) 透明度事件取值 0..1，Phira 用 0..255；旋转与流速单位相同；
 //   6) 旧格式没有事件层，事件是线性连续块；装换后每个事件都是线性(缓动 1)事件。
 static double LegacyXCoord(const Json* x) { return ((x ? x->NumOr(0.5) : 0.5) - 0.5) * 1350.0; }
 static double LegacyYCoord(const Json* y) { return ((y ? y->NumOr(0.5) : 0.5) - 0.5) * 900.0; }
@@ -402,7 +555,7 @@ static bool ChartFromLegacyJson(const Json& root, Chart& c) {
     if (firstBpm <= 0) firstBpm = 120.0;
     nc.bpms.push_back(BpmEntry(firstBpm, 0.0));
 
-    static const int kTypeMap[5] = { 1, 1, 4, 2, 3 };   // 旧 1 Tap / 2 Drag / 3 Hold / 4 Flick → RPE
+    static const int kTypeMap[5] = { 1, 1, 4, 2, 3 };   // 旧 Phigros 1 Tap / 2 Drag / 3 Hold / 4 Flick → Phira 1 Tap / 4 Drag / 2 Hold / 3 Flick
     for (size_t li = 0; jl && jl->type == Json::ARR && li < jl->arr.size(); li++) {
         const Json& lo = jl->arr[li];
         if (lo.type != Json::OBJ) continue;
@@ -486,7 +639,7 @@ bool ChartFromJson(const Json& root, Chart& c, std::wstring* err) {
     const Json* meta = root.Get(L"META");
     const Json* jl = root.Get(L"judgeLineList");
     if (!jl || jl->type != Json::ARR) {
-        if (err) *err = L"缺少 judgeLineList（不是 RPE / Phigros 谱面格式的 JSON）";
+        if (err) *err = L"缺少 judgeLineList（不是 Phira 谱面 JSON，也不是可导入的旧版 Phigros 谱面）";
         return false;
     }
     // 旧版 Phigros 谱面：没有 eventLayers，带 notesAbove/notesBelow 或 judgeLineMoveEvents，或根上有 formatVersion

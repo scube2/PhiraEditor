@@ -1,5 +1,5 @@
 // ============================================================================
-//  noteskin.h — Phira 音符材质包（note-skin 目录）加载与贴图绘制（GDI+）
+//  noteskin.h — Phira 音符材质包（当前附带 Phigros 官方资源包）（note-skin 目录）加载与贴图绘制（GDI+）
 //  目录格式：click/drag/flick/hold.png + info.yml（+ 可选 hit_fx.png）
 //  新增：旋转 + 透明度贴图（预览区判定线按角度摆放音符）、Hold 三段切片、
 //        曲绘（illustration）背景图加载与铺满绘制。

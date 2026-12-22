@@ -100,6 +100,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             OnKeyDown(wParam, shift, ctrl);
             return 0;
         }
+        case WM_KEYUP: {
+            OnKeyUp(wParam);
+            return 0;
+        }
         case WM_SYSKEYDOWN: {   // Alt+←/→/↑/↓：微调选中对象（不进系统菜单）
             if ((wParam == VK_LEFT || wParam == VK_RIGHT || wParam == VK_UP || wParam == VK_DOWN) &&
                 g.modal == M_NONE && g.activeBox == 0) {

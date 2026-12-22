@@ -111,6 +111,49 @@ static void DrawTextClip(HDC dc, const RECT& r, const std::wstring& s, COLORREF 
     SelectObject(dc, old);
     RestoreDC(dc, saved);
 }
+// 在矩形内自动换行绘制文字（按像素宽度贪心折行，支持 '\n'），返回绘制结束后的 y 坐标。
+// 用于 modal 提示 / 点描述窗口信息等，避免长文字被单行裁掉或压到按钮上。
+static int DrawWrapText(HDC dc, const RECT& r, const std::wstring& s, COLORREF col, HFONT f, int lineH) {
+    if (s.empty() || r.right <= r.left || r.bottom <= r.top || lineH <= 0) return r.top;
+    int saved = SaveDC(dc);
+    IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
+    HFONT old = (HFONT)SelectObject(dc, f ? f : g_fUi);
+    SetTextColor(dc, col);
+    SetBkMode(dc, TRANSPARENT);
+    const int maxW = r.right - r.left;
+    int y = r.top;
+    std::wstring line;
+    size_t i = 0;
+    auto flush = [&]() {
+        if (!line.empty()) TextOutW(dc, r.left, y, line.c_str(), (int)line.size());
+        line.clear();
+        y += lineH;
+    };
+    while (i < s.size() && y + lineH <= r.bottom) {
+        wchar_t ch = s[i];
+        if (ch == L'\n') { flush(); i++; continue; }
+        std::wstring test = line;
+        test.push_back(ch);
+        SIZE sz;
+        sz.cx = sz.cy = 0;
+        GetTextExtentPoint32W(dc, test.c_str(), (int)test.size(), &sz);
+        if (sz.cx > maxW && !line.empty()) {
+            flush();
+            if (y + lineH > r.bottom) break;
+        } else {
+            line.push_back(ch);
+            i++;
+        }
+    }
+    if (i >= s.size() && !line.empty() && y + lineH <= r.bottom) {
+        TextOutW(dc, r.left, y, line.c_str(), (int)line.size());
+        y += lineH;
+    }
+    SelectObject(dc, old);
+    RestoreDC(dc, saved);
+    return y;
+}
+
 static int TextW(HDC dc, const std::wstring& s, HFONT f) {
     HFONT old = (HFONT)SelectObject(dc, f ? f : g_fUi);
     SIZE sz;
@@ -200,7 +243,9 @@ static void CollectBtns() {
     AddB(g.btns, B_BPM, x, y, 50, h, L"BPM", L"编辑 BPM 速度列表"); x += 54;
     AddB(g.btns, B_LOUD, x, y, 76, h, L"音频响度", L"改变帧或全曲的音频响度"); x += 80;
     AddB(g.btns, B_HITVOL, x, y, 76, h, L"打击音量", L"调整预览时按键打击音效的音量"); x += 80;
-    AddB(g.btns, B_HELP, x, y, 52, h, L"帮助", L"查看快捷键与使用说明");
+    AddB(g.btns, B_HELP, x, y, 52, h, L"帮助", L"查看快捷键与使用说明"); x += 56;
+    AddB(g.btns, B_FIT, x, y, 86, h, WFormat(L"拟合 %.2g%%", g.fitTolPct).c_str(),
+         L"导出 chart.json 时把表达式/点描述曲线拆成标准事件的拟合误差上限（点击调整精度）");
 
     // ---- 顶栏第 2 行：播放/帧/读数 ----
     x = 8; y = 39; h = 26;
@@ -412,28 +457,29 @@ static const wchar_t* kHelpLines[] = {
     L"标题栏的 * 表示“当前谱面内容与上次打开/保存时不同”：用内容指纹判断，把某个值改了又改回原样（或撤销回刚打开的状态）时 * 会自动消失。",
     L"谱面编辑器不分析音频、不显示波形：导入音频只用于预览播放，并在音符到判定线时播放打击音效。",
     L"改变响度（Ctrl+L 或顶栏“音频响度”）：给 1 ms 帧号范围内的 PCM 乘一个增益（dB：+ 更响、− 更轻，范围 −60~+24，超出 16 位会削波）；可只改某帧、某段（起止帧都含）或点“填入全曲”改整首。支持 Ctrl+Z 撤销 / Ctrl+Y 重做并标明操作；改过响度后导出 PEZ 会内嵌重新编码的 WAV（info.yml 的 music 自动指向它），存为 JSON 时会在同目录写 <JSON名>_edited.wav 并把谱面的 music 指向该文件。",
+    L"曲线导出拟合精度（顶栏“拟合 0.5%”按钮）：决定导出 chart.json / PEZ 时把表达式 / 点描述曲线烘焙成多少段标准线性事件；误差上限越小越精确、分段越多（默认 0.5%，范围 0.01~10%，单事件最多 512 段）。",
     L"打击音量（顶栏“打击音量”按钮）：打开弹窗调整预览时按键的打击音效音量（0~200%，默认 100%）；确定后立即试听一次，不会修改谱面或音频。",
     L"",
-    L"【判定线事件 · 变化曲线（缓动 / 贝塞尔 / 自定义表达式）】",
-    L"事件描述“某个值在一段时间里从起始值 s 变到结束值 e”，变化曲线决定中间怎么走：把这段时间归一化为进度 p =（当前时刻 − 起始帧）/（结束帧 − 起始帧）∈ [0,1]，曲线算出缓动进度 amt = f(p)，实际值 = s + (e − s) × amt。amt 通常从 0 走到 1；允许冲出 0~1 就得到回弹、超调效果。",
-    L"① 缓动（easingType，1~29）：谱面内置的 29 种预设曲线。1 线性；2 正弦缓出 / 3 正弦缓入 / 6 正弦缓入缓出；4、5、7 二次缓出 / 缓入 / 缓入缓出；8~13 三次、四次；14、15 五次；16、17 指数；18、19、22 圆形；20、21、23 回弹（Back，会冲过 1 再回来）；24、25、29 弹性（Elastic）；26、27、28 弹跳（Bounce）。填 1~29 即选中对应预设。",
-    L"② 贝塞尔（把“缓动”填 0 即启用，对应 RPE 的 bezier=1 + bezierPoints）：一条三次贝塞尔曲线，起点固定 P0 = (0, 0)、终点固定 P3 = (1, 1)，中间由两个控制点 P1 = (x1, y1)、P2 = (x2, y2) 决定弯曲形状——横轴 x 是时间进度 p，纵轴 y 是缓动进度 amt，所以它描述的正是“值随时间怎么变化”的曲线。x1、x2 一般在 0~1 之间（影响时间怎么分配：越大前段越慢/越快），y1、y2 也可以超出 0~1（做先回退再冲出去的过冲）。例：CSS 的 ease = (0.25, 0.1, 0.25, 1)，ease-in = (0.42, 0, 1, 1)，ease-in-out = (0.42, 0, 0.58, 1)；默认 (0.5, 0, 0.5, 1) 就是对称的 S 形缓入缓出。贝塞尔是 Phira / RPE 原生支持的格式，导出后在 Phira 里效果一致。",
-    L"③ 自定义表达式（对话框最下面的“曲线表达式”框，留空 = 不用；填了以后优先于缓动和贝塞尔）：直接写数学式子，变量 p（也可以写 t 或 x）表示 0→1 的时间进度，式子算出的结果就是缓动进度 amt。",
-    L"　· 运算：+ − * / %（取余）、^（乘方，也可写 **，右结合）、括号；支持隐式乘法（2p、2(p+1)、(p+1)(p-1)、2pi 都可）；一元 + − !；比较 < <= > >= == !=；逻辑 && ||；三元 cond ? a : b。",
-    L"　· 常量：pi（π）、tau（2π）、e、phi（黄金比）、true / false。全角符号（（）× ÷ ＋ − 等）、≤ ≥ ≠ 会自动当成半角写法。",
-    L"　· 函数：sin cos tan asin acos atan atan2 sinh cosh tanh exp ln log（=自然对数）lg log10 log2 sqrt cbrt abs sign floor ceil round trunc fract tri deg rad min max pow mod hypot step(edge,x) smoothstep(e0,e1,x) lerp(a,b,t) clamp(x,lo,hi) if(cond,a,b)。参数个数写错会有提示。",
-    L"　· 例子：p*p（二次缓入）；1-(1-p)^3（三次缓出）；sin(p*pi/2)（正弦缓出）；0.5-0.5*cos(pi*p)（正弦缓入缓出）；p<0.5 ? 2*p*p : 1-(-2*p+2)^2/2（二次缓入缓出）；smoothstep(0,1,p)；lerp(0,1,p*p)；1-p（从结束值倒着变到起始值）；p + 0.1*sin(4*pi*p)（边走边抖）；p>=0.5 ? 1 : 0（半程瞬间跳变）。",
-    L"　· 实时预览：添加 / 编辑事件对话框右侧就是变化曲线实时预览图。改左边任一字段（起始值、结束值、缓动、贝塞尔控制点、表达式）——哪怕只是正在输入的字符——曲线立刻重画；贝塞尔模式还会画出 P1、P2 两个控制点、控制多边形和 P0/P3 端点；底部显示曲线名、s→e、f(0.5) 中点值。表达式写错时预览下方红字指出错在哪，按“确定”会拦下来不关对话框，改好再确定。时间轴事件条上的小曲线预览也会同步用同一条曲线。",
-    L"　· 导出说明：自定义表达式保存在事件 JSON 的扩展字段 \"expr\" 里，PhiraEditor 重新打开会读回来继续用；Phira / RPE 不认识这个字段时会忽略它，按同一事件里的“缓动 / 贝塞尔”字段回退。所以要让谱面在 Phira 里也按自定义形状动，请用贝塞尔或相近的缓动（或让 expr 留空）。",
+    L"【判定线事件 · 变化曲线（内置缓动 / 表达式 / 点描述）】",
+    L"事件描述“某个值在一段时间里从起始值 s 变到结束值 e”，变化曲线决定中间怎么走。把这段时间归一化为时间进度 p =（当前时刻 − 起始帧）/（结束帧 − 起始帧）∈ [0,1]，曲线得到变化进度 amt，实际值 = s + (e − s) × amt。事件弹窗用三个勾选框选择描述方式；右侧预览图横轴 x 是时间 0~100%，纵轴 y 是变化进度 0~100%。",
+    L"① 内置缓动（easingType，1~29）：谱面内置的 29 种预设曲线。1 线性；2 正弦缓出 / 3 正弦缓入 / 6 正弦缓入缓出；4、5、7 二次；8~13 三次、四次；14、15 五次；16、17 指数；18、19、22 圆形；20、21、23 回弹；24、25、29 弹性；26、27、28 弹跳。",
+    L"② 贝塞尔：只有选中“内置缓动”且缓动填 0 时才出现一行“贝塞尔 x1, y1, x2, y2”。P0=(0%,0%)、P3=(100%,100%) 固定，P1/P2 控制弯曲；x1,x2 一般在 0~1，y1,y2 可超出 0~1 做过冲。例：0.25,0.1,0.25,1 是 CSS ease；0.42,0,1,1 是 ease-in；0.5,0,0.5,1 是对称 S 形。导出为 bezier=1 与 bezierPoints，Phira 可识别。",
+    L"③ 表达式：x 为时间（0~100%），式子结果 y 为变化进度（0~100%），实际进度 amt = y / 100。支持 + − * / % ^（也可写 **）、括号、隐式乘法 2x、一元 + − !、比较 < <= > >= == !=、逻辑 && ||、三元 cond?a:b。",
+    L"　· 常量 pi/tau/e/phi/true/false；函数 sin cos tan asin acos atan atan2 sinh cosh tanh exp ln log lg log10 log2 sqrt cbrt abs sign floor ceil round trunc fract tri deg rad min max pow mod hypot step smoothstep lerp clamp if。",
+    L"　· 例：x；100*(1-(1-x/100)^3)；100*sin(x/100*pi/2)；50-50*cos(pi*x/100)；smoothstep(0,100,x)；100。旧谱面用 p/t（0→1 时间、0→1 结果）的写法仍兼容。",
+    L"④ 点描述：点“编辑点曲线…”在单独窗口里编辑，左侧为正方形预览画布（两轴 0~100%，25% 倍数刻度）。固定端点为 (0%,0%) 与 (100%,100%)，添加 n 个中间点（最多 32 个），共 n+2 个点；鼠标点中间点可选中并拖动（右侧也能改 X/Y 数值）。点“添加点”按钮亮起后，鼠标移到画布显示灰色虚点和虚线预示结果，点击添加一个点后按钮自动关闭，再点按钮取消；按住 Ctrl 在画布空白处左键也可进入添加状态并连续加点，松开 Ctrl 自动退出。连法可选“折线连接”（默认，点间直线相连）或“多项式曲线”（唯一的 n+1 次多项式穿过全部点）。窗口内 Ctrl+Z / Ctrl+Y 可撤销 / 重做加点、删点、拖点、改数值和切换连法。",
+    L"　· 实时预览：改起始值、结束值、勾选方式或任一曲线参数时右侧立刻重画；表达式出错会在预览下方红字提示，按“确定”会被拦下。两个预览框（事件对话框与点曲线窗口）内都可用鼠标滚轮连续平滑地上下平移纵轴（普通滚轮一格约 4%，不限制范围），查看超出 0~100% 的回弹/过冲曲线。时间轴事件条上的小曲线预览也同步。",
+    L"　· 导出为标准格式：chart.json / PEZ 不会写出任何私有扩展字段。表达式、点描述曲线在导出时自动烘焙成多段线性标准事件（easingType=1、bezier=0，时间按 1/9600 拍对齐），折线点描述按原始折点精确拆段，多项式/表达式按顶栏“拟合精度”的误差上限自适应分段；所有事件只包含 Phira 标准事件字段。流速事件标准不支持贝塞尔，也会被烘焙成标准分段（不会导出 bezier / bezierPoints）。导出后原曲线变为标准分段事件，PEr 重新打开看到的是分段后的关键帧。",
     L"",
-    L"【RPE 谱面格式 / Phira 谱面信息】",
+    L"【Phira 谱面文件与谱面信息】",
+    L"本项目编辑并导出的是 Phira 谱面文件（chart.json / .pez 谱面包）；字段约定沿用 RPE 这一前辈编辑器的格式。Phigros 是原游戏，本项目附带的材质包来自 Phigros 官方资源包；旧版 Phigros 谱面只作为导入兼容来源，导入后统一转换成 Phira 谱面。",
     L"“谱面信息 (M)”包括：曲名/曲师/谱师/画师/等级/偏移，以及 封面 illustration（曲目选择页封面图）和 游玩背景 background（预览与游玩时铺在判定线后的背景图）。",
-    L"RPEVersion 是 RPE 谱面 JSON 的格式版本标记（不是 Phira 版本，也不用用户手填）；本编辑器固定导出 Phira 稳定识别的 150（Phira 读取 RPE 格式时按它判断兼容规则）。",
-    L"导入兼容：.pez / .zip 谱面包不要求固定文件名——info.yml 或 info.txt（键名不区分大小写，Song/Picture 等旧写法也认）、谱面 JSON、音频、封面图都按声明名查找，找不到时按类型兜底；同时支持 RPE chart.json 与旧版 Phigros 格式（formatVersion 3/1，notesAbove/notesBelow、[0,1] 移动坐标、1/32 拍时间）。",
+    L"RPEVersion 是 Phira / RPE 谱面 JSON 的格式版本标记（不是 Phira 或程序版本，也不用用户手填）；本编辑器固定导出 Phira 稳定识别的 150。",
+    L"导入兼容：.pez / .zip 谱面包不要求固定文件名——info.yml 或 info.txt（键名不区分大小写，Song/Picture 等旧写法也认）、谱面 JSON、音频、封面图都按声明名查找，找不到时按类型兜底；同时支持 Phira chart.json 与旧版 Phigros 谱面格式（formatVersion 3/1，notesAbove/notesBelow、[0,1] 移动坐标、1/32 拍时间）。",
     L"初始封面与游玩背景都使用程序目录的 default_picture.png（1×1 纯黑 PNG）；点“选择…图片”换自定义图，点“恢复默认”回到它。导出时两个文件都会打进 .pez，info.yml 写 illustration: <封面> 与 background: <背景>，chart.json 的 META.background 也写背景文件名。",
-    L"导出为 Phira 谱面包 .pez（info.yml + chart.json + 音乐 + 封面 illustration + 游玩背景 background），也可只保存 chart.json（RPE JSON）。",
-    L"支持：多判定线（父线/锚点/遮罩/zOrder/BPM 倍率）、事件层（透明度/MoveX/MoveY/旋转/流速）、29 种缓动 + 贝塞尔 + 自定义变化曲线表达式、",
-    L"Tap/Hold/Flick/Drag 全部属性、实时预览（音符材质包 + 原比例贴图 + 游玩背景）、到线打击音效。",
+    L"导出为 Phira 谱面包 .pez（info.yml + chart.json + 音乐 + 封面 illustration + 游玩背景 background），也可只保存 Phira 谱面 chart.json。",
+    L"支持：多判定线（父线/锚点/遮罩/zOrder/BPM 倍率）、事件层（透明度/MoveX/MoveY/旋转/流速）、29 种缓动 + 贝塞尔 + 表达式 + 点描述曲线、",
+    L"Tap/Hold/Flick/Drag 全部属性、实时预览（音符材质包 + 原比例贴图 + 游玩背景）、到线打击音效；Hold 完整过线后才计入连击。",
 };
 
 // ---------------- v14：自定义变化曲线表达式的小缓存（时间轴每帧重绘用） ----------------
@@ -492,23 +538,40 @@ void LayoutModal() {
     if (g.modal == M_NONE) return;
     int kHelpLineCount = (int)(sizeof(kHelpLines) / sizeof(kHelpLines[0]));
     bool evDlg = (g.modal == M_EVENT_ADD || g.modal == M_EVENT_EDIT);
+    int ptSide = 384;
     int mw = 620;
     if (evDlg) mw = 1120;
+    if (g.modal == M_EVPOINTS) {
+        // 点描述窗口尽量给大画布（默认 640×640；小屏按窗口宽高自动收缩）
+        ptSide = 640;
+        int capW = (g.W - 20) - 528;
+        int capH = (g.H - 16) - 124;
+        if (capW < ptSide) ptSide = capW;
+        if (capH < ptSide) ptSide = capH;
+        if (ptSide < 240) ptSide = 240;
+        if (ptSide > 680) ptSide = 680;
+        mw = ptSide + 528;
+    }
     if (g.modal == M_BPM) mw = 640;
     if (g.modal == M_META) mw = 680;
     if (g.modal == M_LOUD) mw = 620;
     if (g.modal == M_HITVOL) mw = 540;
+    if (g.modal == M_FIT) mw = 680;
     if (g.modal == M_HELP) mw = 960;
     if (mw > g.W - 20) mw = g.W - 20;
     int rowH = 32;
     int n = (int)g.fields.size();
+    int visN = 0;
+    for (int i = 0; i < n; i++) if (g.fields[(size_t)i].visible) visN++;
     int bodyH = 0;
     if (g.modal == M_HELP) bodyH = 0;
     else if (g.modal == M_BPM) bodyH = ((n + 1) / 2) * rowH + 44;
     else if (g.modal == M_META) bodyH = n * rowH + 78;   // v18：两行图片（封面 / 游玩背景）
-    else if (g.modal == M_LOUD) bodyH = n * rowH + 78;  // 快捷按钮 + 说明
-    else if (g.modal == M_HITVOL) bodyH = n * rowH + 46;  // 一行说明
-    else if (evDlg) bodyH = n * rowH + 122;
+    else if (g.modal == M_LOUD) bodyH = n * rowH + 94;  // 快捷按钮 + 可折成两行的说明
+    else if (g.modal == M_HITVOL) bodyH = n * rowH + 60;  // 说明可折行
+    else if (g.modal == M_FIT) bodyH = n * rowH + 196;   // 说明分多行自动换行
+    else if (g.modal == M_EVPOINTS) bodyH = ptSide + 16;
+    else if (evDlg) bodyH = ((visN * rowH + 40 > 384) ? (visN * rowH + 40) : 384) + 182;
     else bodyH = n * rowH + ((g.modal == M_NOTE_ADD || g.modal == M_NOTE_EDIT) ? 42 : 0);
     int mh;
     if (g.modal == M_HELP) { mh = g.H - 16; if (mh < 240) mh = g.H - 4; }
@@ -572,22 +635,60 @@ void LayoutModal() {
             if (ry + 24 > ay - 4) break;
             AddB(g.mbtns, B_BPM_DEL0 + i, mx + mw - 60, ry, 44, 24, L"删除", L"删除这一行BPM");
         }
+    } else if (g.modal == M_EVPOINTS) {
+        // 左侧正方形预览画布（选点 / 拖点 / 开启“添加点”后点击加点），右侧操作与选中点数值
+        g.rcPtPrev = RECT{ mx + 24, my + 56, mx + 24 + ptSide, my + 56 + ptSide };
+        int rx = g.rcPtPrev.right + 24;
+        int ry = my + 64;
+        AddB(g.mbtns, B_PT_LINE, rx, ry, 136, 28,
+             g.ptInterp != 0 ? L"☑ 折线连接" : L"☐ 折线连接", L"点与点之间直接用直线连接（默认）", g.ptInterp != 0);
+        AddB(g.mbtns, B_PT_POLY, rx + 144, ry, 140, 28,
+             g.ptInterp == 0 ? L"☑ 多项式曲线" : L"☐ 多项式曲线", L"用 n+1 次多项式穿过全部 n+2 个点", g.ptInterp == 0);
+        ry += 42;
+        AddB(g.mbtns, B_PT_ADD, rx, ry, 224, 28,
+             g.ptAddMode ? L"添加点（已开启）" : L"添加点（点击预览加点）",
+             L"点击一次进入添加状态（按钮亮起），加完一个点自动关闭；误点再按一次取消。按住 Ctrl 在预览左键可连续加点，松开 Ctrl 退出",
+             g.ptAddMode);
+        AddB(g.mbtns, B_PT_DEL_SEL, rx + 232, ry, 150, 28, L"删除选中点", L"删除当前选中的中间点（Ctrl+Z 可撤销）");
+        ry += 46;
+        if (g.ptSel >= 0 && g.ptSel < (int)g.ptEdit.size() && n >= 2) {
+            g.fields[0].r = RECT{ rx + 104, ry, rx + 244, ry + 24 };
+            g.fields[1].r = RECT{ rx + 104, ry + 36, rx + 244, ry + 60 };
+        }
     } else {
         int editX = mx + 232;
         int editW;
         if (evDlg) {
-            // v14：右侧留 300px 给变化曲线实时预览；下方留两行提示
-            int prevLeft = mx + mw - 20 - 300;
+            // 右侧 384×384 正方形预览框（内部绘图区也是正方形，带 25% 倍数坐标轴）；字段下方一行放三种曲线方式勾选
+            int prevLeft = mx + mw - 20 - 384;
             editW = prevLeft - 16 - editX;
             if (editW < 160) editW = 160;
-            g.rcEvPrev = RECT{ prevLeft, fy + 2, mx + mw - 20, fy + n * rowH - 4 };
+            g.rcEvPrev = RECT{ prevLeft, fy, mx + mw - 20, fy + 384 };
         } else {
             editW = mw - 232 - 24;
         }
+        int row = 0;
         for (int i = 0; i < n; i++) {
-            int ry = fy + i * rowH;
+            if (!g.fields[(size_t)i].visible) { memset(&g.fields[(size_t)i].r, 0, sizeof(RECT)); continue; }
+            int ry = fy + row * rowH;
+            row++;
             g.fields[(size_t)i].r.left = editX; g.fields[(size_t)i].r.right = editX + editW;
             g.fields[(size_t)i].r.top = ry; g.fields[(size_t)i].r.bottom = ry + 24;
+        }
+        if (evDlg) {
+            int cy = fy + visN * rowH + 6;
+            int cm = g.editingEvTmp.curve;
+            int bwn = 110, gap = 4;
+            AddB(g.mbtns, B_CURVE_EASE, editX, cy, bwn, 28, cm == CM_EASE ? L"☑ 内置缓动" : L"☐ 内置缓动", L"用 1~29 内置缓动（0 = 贝塞尔）", cm == CM_EASE);
+            AddB(g.mbtns, B_CURVE_EXPR, editX + (bwn + gap), cy, bwn, 28, cm == CM_EXPR ? L"☑ 表达式" : L"☐ 表达式", L"用表达式 y=f(x) 描述变化曲线", cm == CM_EXPR);
+            AddB(g.mbtns, B_CURVE_POINTS, editX + (bwn + gap) * 2, cy, bwn, 28, cm == CM_POINTS ? L"☑ 点描述" : L"☐ 点描述", L"用若干个点描述变化曲线（单独窗口编辑）", cm == CM_POINTS);
+            if (cm == CM_POINTS) {
+                // 严格限制在左侧字段区内，不越过右侧正方形预览框
+                int bx = editX + (bwn + gap) * 3;
+                int bw = editX + editW - bx;
+                if (bw > 130) bw = 130;
+                if (bw >= 76) AddB(g.mbtns, B_EV_PT_EDIT, bx, cy, bw, 28, L"编辑点曲线…", L"打开点描述曲线窗口");
+            }
         }
         if (g.modal == M_NOTE_ADD || g.modal == M_NOTE_EDIT) {
             int ty = fy + n * rowH + 8;
@@ -612,7 +713,7 @@ void LayoutModal() {
             int ty = fy + n * rowH + 6;
             AddB(g.mbtns, B_LOUD_CUR, editX, ty, 108, 26, L"填入当前帧", L"起止帧填入光标当前帧");
             AddB(g.mbtns, B_LOUD_ALL, editX + 116, ty, 108, 26, L"填入全曲", L"起止帧填0到音频末帧");
-            g.rcLoudHint = RECT{ mx + 16, ty + 34, mx + mw - 16, ty + 56 };
+            g.rcLoudHint = RECT{ mx + 16, ty + 34, mx + mw - 16, ty + 76 };
         }
     }
     // 底部按钮
@@ -1341,7 +1442,13 @@ static void PaintPreview(HDC dc) {
             for (size_t ni = 0; ni < L.notes.size(); ni++) {
                 if (L.notes[ni].isFake) continue;
                 total++;
-                if (ni < cl.nStartSec.size() && cl.nStartSec[ni] <= sec + 1e-6) passed++;
+                // Phigros / Phira 判定：Hold 要整条过完判定线（按下准确 + 维持按压到音符完整）才计连击
+                bool done;
+                if (L.notes[ni].type == 2)
+                    done = ni < cl.nEndSec.size() && cl.nEndSec[ni] <= sec + 1e-6;
+                else
+                    done = ni < cl.nStartSec.size() && cl.nStartSec[ni] <= sec + 1e-6;
+                if (done) passed++;
             }
         }
         int score = total > 0 ? (int)llround(1000000.0 * passed / total) : 0;
@@ -1656,7 +1763,7 @@ static void PaintTimelineBody(HDC dc, bool drawCursor) {
                     if (vmax - vmin < 1e-9) vmax = vmin + 1.0;
                     HPEN pen = CreatePen(PS_SOLID, 1, LerpColor(RGB(15, 19, 26), tc, 0.95));
                     HGDIOBJ op = SelectObject(dc, pen);
-                    const ExprProgram* epr = ev.expr.empty() ? nullptr : CachedExprProgram(ev.expr);
+                    const ExprProgram* epr = (ev.curve == CM_EXPR && !ev.expr.empty()) ? CachedExprProgram(ev.expr) : nullptr;
                     int prevX = 0, prevY = 0;
                     for (int k = 0; k <= 32; k++) {
                         double pr = k / 32.0;
@@ -1667,7 +1774,7 @@ static void PaintTimelineBody(HDC dc, bool drawCursor) {
                             if (q < 0) q = 0;
                             if (q > 1) q = 1;
                         }
-                        double val = CurveProgress(q, ev.easing, ev.bez, ev.bz, epr);
+                        double val = CurveProgress(q, ev.easing, ev.bez, ev.bz, epr, ev.curve, ev.pointInterp, &ev.cpts);
                         double vv = ev.s + (ev.e - ev.s) * val;
                         double ny = 1.0 - (vv - vmin) / (vmax - vmin);
                         if (ny < 0.05) ny = 0.05;
@@ -1879,90 +1986,111 @@ static COLORREF LightColor(COLORREF c, double k) {
     return RGB(r, gg, b);
 }
 
-// ---------------- v14：事件对话框右侧的变化曲线实时预览 ----------------
+// 变化曲线预览：在外框内取正方形绘图区（左边留 y 刻度，下面留 x 刻度与信息行）
+void CurvePlotRectFor(const RECT& rc, RECT* out) {
+    int left = 48, right = 14, top = 30, bottom = 74;
+    int availW = (rc.right - rc.left) - left - right;
+    int availH = (rc.bottom - rc.top) - top - bottom;
+    int side = availW < availH ? availW : availH;
+    if (side < 40) side = 40;
+    int pl = rc.left + left + (availW - side) / 2;
+    int pt = rc.top + top + (availH - side) / 2;
+    out->left = pl; out->top = pt; out->right = pl + side; out->bottom = pt + side;
+}
+
+// 正方形曲线图：x 固定 0~100%，y 视图 [yMin, yMin+1]（滚轮连续平滑平移、不限制范围）；两轴都按 25% 倍数标刻度
+static void PaintCurveGridAxes(HDC dc, const RECT& plot, double yMin) {
+    FillC(dc, plot, RGB(10, 14, 21));
+    FrameC(dc, plot, C_BORDER);
+    // 竖网格 / x 轴：固定 0%、25%、50%、75%、100%
+    for (int i = 0; i <= 4; i++) {
+        int gx = plot.left + (plot.right - plot.left) * i / 4;
+        if (i > 0 && i < 4) FillC(dc, RECT{ gx, plot.top + 1, gx + 1, plot.bottom }, RGB(28, 38, 54));
+        std::wstring xl = WFormat(L"%d%%", i * 25);
+        RECT xr;
+        if (i == 0) xr = RECT{ gx - 6, plot.bottom + 2, gx + 44, plot.bottom + 19 };
+        else if (i == 4) xr = RECT{ gx - 42, plot.bottom + 2, gx + 8, plot.bottom + 19 };
+        else xr = RECT{ gx - 28, plot.bottom + 2, gx + 28, plot.bottom + 19 };
+        DrawTextClip(dc, xr, xl, C_DIM, DT_CENTER | DT_VCENTER | DT_SINGLELINE, g_fXS);
+    }
+    // 横网格 / y 轴：始终落在 25% 的整数倍（可为负或超过 100%），随视图平滑滚动
+    int k0 = (int)ceil(yMin * 4.0 - 1e-9);
+    int k1 = (int)floor((yMin + 1.0) * 4.0 + 1e-9);
+    for (int k = k0; k <= k1; k++) {
+        double yp = k * 0.25;
+        int gy = plot.bottom - (int)((yp - yMin) * (plot.bottom - plot.top) + 0.5);
+        if (gy > plot.top && gy < plot.bottom) FillC(dc, RECT{ plot.left + 1, gy, plot.right, gy + 1 }, RGB(28, 38, 54));
+        if (gy < plot.top - 2 || gy > plot.bottom + 2) continue;
+        std::wstring yl = WFormat(L"%d%%", k * 25);
+        DrawTextClip(dc, RECT{ plot.left - 46, gy - 9, plot.left - 5, gy + 10 }, yl, C_DIM, DT_RIGHT | DT_VCENTER | DT_SINGLELINE, g_fXS);
+    }
+    // 纵轴范围提示（滚轮平滑连续平移，无范围限制）
+    std::wstring tag = WFormat(L"y 视图 %d%%~%d%% · 滚轮平滑上下", (int)llround(yMin * 100.0), (int)llround((yMin + 1.0) * 100.0));
+    bool shifted = fabs(yMin) > 1e-6;
+    DrawTextClip(dc, RECT{ plot.left, plot.top - 22, plot.right, plot.top - 4 }, tag,
+                 shifted ? RGB(255, 208, 96) : C_DIM, DT_RIGHT | DT_VCENTER | DT_SINGLELINE, g_fXS);
+}
+
+// ---------------- 事件对话框 / 点曲线窗口：正方形变化曲线预览 ----------------
 static void PaintEventPreview(HDC dc) {
     RECT rc = g.rcEvPrev;
     if (rc.right - rc.left < 80 || rc.bottom - rc.top < 90) return;
     FillC(dc, rc, C_EDIT);
     FrameC(dc, rc, C_BORDER);
-    DrawTextClip(dc, RECT{ rc.left + 10, rc.top + 5, rc.right - 10, rc.top + 27 }, L"变化曲线实时预览",
-                 C_ACCENT2, DT_LEFT | DT_VCENTER | DT_SINGLELINE, g_fB);
+    DrawTextClip(dc, RECT{ rc.left + 10, rc.top + 5, rc.left + 170, rc.top + 27 }, L"变化曲线预览",
+                 C_ACCENT2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fB);
 
-    // 字段：3 起始值 / 4 结束值 / 5 缓动 / 6..9 贝塞尔控制点 / 10 曲线表达式
+    // 字段：3 起始值 / 4 结束值 / 5 缓动 / 6 贝塞尔（x1,y1,x2,y2 一行）/ 7 表达式
     double s = LiveFieldD(3, 0.0);
     double e = LiveFieldD(4, s);
     int ez = LiveFieldInt(5, 1);
     float bz[4];
-    bz[0] = (float)LiveFieldD(6, 0.5f);
-    bz[1] = (float)LiveFieldD(7, 0.0f);
-    bz[2] = (float)LiveFieldD(8, 0.5f);
-    bz[3] = (float)LiveFieldD(9, 1.0f);
-    std::wstring exprText = LiveFieldStr(10);
+    if (!ParseBezierPacked(LiveFieldStr(6), bz)) { bz[0] = 0.5f; bz[1] = 0.0f; bz[2] = 0.5f; bz[3] = 1.0f; }
+    std::wstring exprText = LiveFieldStr(7);
     size_t t0 = 0, t1 = exprText.size();
     while (t0 < t1 && exprText[t0] == L' ') t0++;
     while (t1 > t0 && exprText[t1 - 1] == L' ') t1--;
     exprText = exprText.substr(t0, t1 - t0);
+    int mode = g.editingEvTmp.curve;
     ExprProgram prog;
     bool hasProg = false;
     std::wstring exprErr;
-    if (!exprText.empty()) {
+    if (mode == CM_EXPR && !exprText.empty()) {
         if (CompileExpr(exprText, prog)) hasProg = true;
         else exprErr = prog.err.empty() ? std::wstring(L"表达式不合法") : prog.err;
     }
-    bool bezActive = !hasProg && (ez <= 0);
+    bool bezActive = (mode == CM_EASE) && (ez <= 0);
     int easing = (ez >= 1) ? (ez > 29 ? 29 : ez) : 1;
 
-    // 画布区域
-    int pl = rc.left + 12, pr = rc.right - 12;
-    int pt = rc.top + 30;
-    int pb = rc.bottom - 66;
-    if (pb - pt < 46) pb = pt + 46;
+    // 正方形绘图区（x、y 都是 0~100%，带 25% 倍数刻度）
+    RECT plot;
+    CurvePlotRectFor(rc, &plot);
+    int pl = plot.left, pr = plot.right, pt = plot.top, pb = plot.bottom;
 
     const int NS = 80;
     double vals[NS + 1];
-    double vmin = s < e ? s : e, vmax = s > e ? s : e;
     for (int k = 0; k <= NS; k++) {
         double p = (double)k / NS;
-        double amt = CurveProgress(p, easing, bezActive, bz, hasProg ? &prog : nullptr);
-        double v = s + (e - s) * amt;
-        vals[k] = v;
-        if (v < vmin) vmin = v;
-        if (v > vmax) vmax = v;
+        double amt;
+        if (mode == CM_POINTS) amt = PointCurveEval(p, g.editingEvTmp.cpts, g.editingEvTmp.pointInterp);
+        else if (mode == CM_EXPR) amt = CurveProgress(p, easing, false, bz, hasProg ? &prog : nullptr, CM_EXPR, 0, nullptr);
+        else amt = CurveProgress(p, easing, bezActive, bz, nullptr, CM_EASE, 0, nullptr);
+        vals[k] = amt;
     }
-    if (bezActive) {
-        // 控制点 y 也纳入纵轴范围，手柄才不会跑出画面
-        double c1 = s + (e - s) * bz[1], c2 = s + (e - s) * bz[3];
-        if (c1 < vmin) vmin = c1;
-        if (c1 > vmax) vmax = c1;
-        if (c2 < vmin) vmin = c2;
-        if (c2 > vmax) vmax = c2;
-    }
-    if (vmax - vmin < 1e-9) { vmin = s - 0.5; vmax = e + 0.5; }
-    double padV = (vmax - vmin) * 0.12;
-    vmin -= padV; vmax += padV;
 
-    RECT plot = { pl, pt, pr, pb };
-    FillC(dc, plot, RGB(10, 14, 21));
-    FrameC(dc, plot, C_BORDER);
-    // 网格 4×4
-    for (int i = 1; i < 4; i++) {
-        int gx = pl + (pr - pl) * i / 4;
-        int gy = pt + (pb - pt) * i / 4;
-        FillC(dc, RECT{ gx, pt + 1, gx + 1, pb }, RGB(26, 36, 50));
-        FillC(dc, RECT{ pl + 1, gy, pr, gy + 1 }, RGB(26, 36, 50));
-    }
-    int XOfP = pl + (pr - pl) / 2;   // 占位避免未用警告
-    (void)XOfP;
+    double yMin = g.evPrevYMin;
+    PaintCurveGridAxes(dc, plot, yMin);
+
     int saved = SaveDC(dc);
     IntersectClipRect(dc, pl + 1, pt + 1, pr - 1, pb - 1);
-    // 贝塞尔：控制多边形 + 控制点 + 端点
+    // 贝塞尔：控制多边形 + 控制点 + 端点（坐标即 0~100% 进度，随纵轴视图平移）
     if (bezActive) {
-        int p0x = pl, p0y = pb - (int)((s - vmin) / (vmax - vmin) * (pb - pt) + 0.5);
-        int p3x = pr, p3y = pb - (int)((e - vmin) / (vmax - vmin) * (pb - pt) + 0.5);
+        int p0x = pl, p0y = pb - (int)((0.0 - yMin) * (pb - pt) + 0.5);
+        int p3x = pr, p3y = pb - (int)((1.0 - yMin) * (pb - pt) + 0.5);
         int p1x = pl + (int)(bz[0] * (pr - pl) + 0.5);
-        int p1y = pb - (int)((s + (e - s) * bz[1] - vmin) / (vmax - vmin) * (pb - pt) + 0.5);
+        int p1y = pb - (int)((bz[1] - yMin) * (pb - pt) + 0.5);
         int p2x = pl + (int)(bz[2] * (pr - pl) + 0.5);
-        int p2y = pb - (int)((s + (e - s) * bz[3] - vmin) / (vmax - vmin) * (pb - pt) + 0.5);
+        int p2y = pb - (int)((bz[3] - yMin) * (pb - pt) + 0.5);
         HPEN dp = CreatePen(PS_DOT, 1, RGB(110, 135, 170));
         HGDIOBJ oldp = SelectObject(dc, dp);
         MoveToEx(dc, p0x, p0y, nullptr); LineTo(dc, p1x, p1y);
@@ -1977,48 +2105,193 @@ static void PaintEventPreview(HDC dc) {
     }
     // 曲线
     {
-        HPEN pen = CreatePen(PS_SOLID, 2, hasProg ? RGB(130, 235, 180) : C_ACCENT);
+        COLORREF cpen = (mode == CM_EXPR) ? RGB(130, 235, 180) : (mode == CM_POINTS ? RGB(255, 208, 96) : C_ACCENT);
+        HPEN pen = CreatePen(PS_SOLID, 1, cpen);
         HGDIOBJ oldp = SelectObject(dc, pen);
         int prevX = 0, prevY = 0;
         for (int k = 0; k <= NS; k++) {
             int px = pl + (int)((double)k / NS * (pr - pl) + 0.5);
-            int py = pb - (int)((vals[k] - vmin) / (vmax - vmin) * (pb - pt) + 0.5);
+            int py = pb - (int)((vals[k] - yMin) * (pb - pt) + 0.5);
             if (k > 0) { MoveToEx(dc, prevX, prevY, nullptr); LineTo(dc, px, py); }
             prevX = px; prevY = py;
         }
         SelectObject(dc, oldp);
         DeleteObject(pen);
     }
+    // 点描述：标出固定端点与中间点
+    if (mode == CM_POINTS) {
+        int e0y = pb - (int)((0.0 - yMin) * (pb - pt) + 0.5);
+        int e1y = pb - (int)((1.0 - yMin) * (pb - pt) + 0.5);
+        FillC(dc, RECT{ pl - 3, e0y - 3, pl + 4, e0y + 4 }, C_ACCENT);
+        FillC(dc, RECT{ pr - 3, e1y - 3, pr + 4, e1y + 4 }, C_ACCENT);
+        for (size_t k = 0; k < g.editingEvTmp.cpts.size(); k++) {
+            int px = pl + (int)(g.editingEvTmp.cpts[k].x * (pr - pl) + 0.5);
+            int py = pb - (int)((g.editingEvTmp.cpts[k].y - yMin) * (pb - pt) + 0.5);
+            FillC(dc, RECT{ px - 4, py - 4, px + 5, py + 5 }, RGB(255, 208, 96));
+            FrameC(dc, RECT{ px - 4, py - 4, px + 5, py + 5 }, RGB(40, 32, 12));
+        }
+    }
     RestoreDC(dc, saved);
 
     // 底部信息两行
-    int iy = pb + 5;
-    if (!exprText.empty()) {
+    int iy = pb + 21;
+    if (mode == CM_EXPR) {
         if (hasProg) {
-            DrawTextClip(dc, RECT{ rc.left + 10, iy, rc.right - 10, iy + 20 }, L"表达式：" + exprText,
+            DrawTextClip(dc, RECT{ rc.left + 10, iy, rc.right - 10, iy + 20 }, L"表达式：y = " + exprText,
                          RGB(130, 235, 180), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fS);
         } else {
             DrawTextClip(dc, RECT{ rc.left + 10, iy, rc.right - 10, iy + 20 }, L"表达式错误：" + exprErr,
                          C_WARN, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fS);
         }
+    } else if (mode == CM_POINTS) {
+        int npt = (int)g.editingEvTmp.cpts.size();
+        std::wstring s1 = WFormat(L"点描述：%s（%d 个中间点，共 %d 点，%d 次）",
+                                  g.editingEvTmp.pointInterp ? L"折线连接" : L"多项式曲线", npt, npt + 2, npt + 1);
+        DrawTextClip(dc, RECT{ rc.left + 10, iy, rc.right - 10, iy + 20 }, s1,
+                     RGB(255, 208, 96), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fS);
     } else if (bezActive) {
         std::wstring s1 = WFormat(L"贝塞尔 P1(%s, %s)  P2(%s, %s)", FmtNum(bz[0]).c_str(), FmtNum(bz[1]).c_str(),
                                   FmtNum(bz[2]).c_str(), FmtNum(bz[3]).c_str());
         DrawTextClip(dc, RECT{ rc.left + 10, iy, rc.right - 10, iy + 20 }, s1,
                      C_ACCENT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fS);
     } else {
-        std::wstring s1 = WFormat(L"缓动 %d：%s", easing, EasingName(easing));
+        std::wstring s1 = WFormat(L"内置缓动 %d：%s", easing, EasingName(easing));
         DrawTextClip(dc, RECT{ rc.left + 10, iy, rc.right - 10, iy + 20 }, s1,
                      C_ACCENT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fS);
     }
-    double mid = vals[NS / 2];
+    double midAmt = vals[NS / 2];
+    double mid = s + (e - s) * midAmt;
     std::wstring s2;
-    if (!exprText.empty() && !hasProg)
-        s2 = WFormat(L"红字=表达式有错，暂停用（%s）预览", (ez <= 0) ? L"贝塞尔" : L"缓动");
+    if (mode == CM_EXPR && !hasProg)
+        s2 = L"红字 = 表达式有错，暂停用内置缓动预览";
     else
-        s2 = WFormat(L"s=%s → e=%s   f(0.5)=%s", FmtNum(s).c_str(), FmtNum(e).c_str(), FmtNum(mid).c_str());
+        s2 = WFormat(L"s=%s → e=%s   f(50%%)=%s   y(50%%)=%.1f%%", FmtNum(s).c_str(), FmtNum(e).c_str(), FmtNum(mid).c_str(), midAmt * 100.0);
     RECT r2 = { rc.left + 10, iy + 19, rc.right - 10, iy + 39 };
     DrawT(dc, r2, s2, C_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fS);
+}
+
+// 点描述窗口：正方形画布。显示固定端点、中间点、曲线；开启添加点时显示灰色虚点与虚线预览，支持鼠标选点/拖点
+static void PaintPtPreview(HDC dc) {
+    RECT rc = g.rcPtPrev;
+    if (rc.right - rc.left < 80) return;
+    FillC(dc, rc, C_EDIT);
+    FrameC(dc, rc, C_BORDER);
+    DrawTextClip(dc, RECT{ rc.left + 10, rc.top + 5, rc.left + 170, rc.top + 27 }, L"点描述曲线预览",
+                 C_ACCENT2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fB);
+    RECT plot;
+    CurvePlotRectFor(rc, &plot);
+    double yMin = g.ptPrevYMin;
+    PaintCurveGridAxes(dc, plot, yMin);
+    int pl = plot.left, pr = plot.right, pt = plot.top, pb = plot.bottom;
+    const int NS = 100;
+
+    // 判断是否有“灰色幽灵点”：添加点模式开启、鼠标在绘图区内、且没碰到现有点
+    bool hasGhost = false;
+    double gx = 0.5, gy = 0.5;
+    int hoverIdx = -1;
+    bool addActive = g.ptAddMode || ((GetKeyState(VK_CONTROL) & 0x8000) != 0);
+    if (addActive && !g.ptDrag && g.lastMouse.x >= plot.left && g.lastMouse.x <= plot.right &&
+        g.lastMouse.y >= plot.top && g.lastMouse.y <= plot.bottom) {
+        gx = (double)(g.lastMouse.x - pl) / (pr - pl);
+        gy = yMin + (double)(pb - g.lastMouse.y) / (pb - pt);
+        if (gx < 0) gx = 0; if (gx > 1) gx = 1;
+        if (gy < 0) gy = 0; if (gy > 1) gy = 1;
+        for (size_t i = 0; i < g.ptEdit.size(); i++) {
+            int px = pl + (int)(g.ptEdit[i].x * (pr - pl) + 0.5);
+            int py = pb - (int)((g.ptEdit[i].y - yMin) * (pb - pt) + 0.5);
+            if (abs(px - g.lastMouse.x) <= 8 && abs(py - g.lastMouse.y) <= 8) hoverIdx = (int)i;
+        }
+        hasGhost = (hoverIdx < 0 && g.ptEdit.size() < 32);
+    }
+
+    int saved = SaveDC(dc);
+    IntersectClipRect(dc, pl + 1, pt + 1, pr - 1, pb - 1);
+
+    // 当前曲线
+    {
+        HPEN pen = CreatePen(PS_SOLID, 1, g.ptInterp ? RGB(255, 208, 96) : RGB(255, 176, 88));
+        HGDIOBJ oldp = SelectObject(dc, pen);
+        int prevX = 0, prevY = 0;
+        for (int k = 0; k <= NS; k++) {
+            double p = (double)k / NS;
+            double amt = PointCurveEval(p, g.ptEdit, g.ptInterp);
+            int px = pl + (int)(p * (pr - pl) + 0.5);
+            int py = pb - (int)((amt - yMin) * (pb - pt) + 0.5);
+            if (k > 0) { MoveToEx(dc, prevX, prevY, nullptr); LineTo(dc, px, py); }
+            prevX = px; prevY = py;
+        }
+        SelectObject(dc, oldp);
+        DeleteObject(pen);
+    }
+    // 灰色幽灵点 + 灰色虚线曲线：预示“点这里会变成什么样”
+    if (hasGhost) {
+        std::vector<CurvePoint> tmp = g.ptEdit;
+        tmp.push_back(CurvePoint(gx, gy));
+        HPEN pen = CreatePen(PS_DASH, 1, RGB(135, 142, 155));
+        HGDIOBJ oldp = SelectObject(dc, pen);
+        int prevX = 0, prevY = 0;
+        for (int k = 0; k <= NS; k++) {
+            double p = (double)k / NS;
+            double amt = PointCurveEval(p, tmp, g.ptInterp);
+            int px = pl + (int)(p * (pr - pl) + 0.5);
+            int py = pb - (int)((amt - yMin) * (pb - pt) + 0.5);
+            if (k > 0) { MoveToEx(dc, prevX, prevY, nullptr); LineTo(dc, px, py); }
+            prevX = px; prevY = py;
+        }
+        SelectObject(dc, oldp);
+        DeleteObject(pen);
+        // 若为折线，额外画出到左右邻点的灰色连线
+        if (g.ptInterp) {
+            HPEN lp = CreatePen(PS_DOT, 1, RGB(120, 126, 138));
+            HGDIOBJ op = SelectObject(dc, lp);
+            double lx = 0, ly = 0, rx = 1, ry = 1;
+            for (size_t i = 0; i < g.ptEdit.size(); i++) {
+                if (g.ptEdit[i].x < gx) { lx = g.ptEdit[i].x; ly = g.ptEdit[i].y; }
+                if (g.ptEdit[i].x > gx && rx == 1 && ry == 1) { rx = g.ptEdit[i].x; ry = g.ptEdit[i].y; }
+            }
+            int px = pl + (int)(gx * (pr - pl) + 0.5), py = pb - (int)((gy - yMin) * (pb - pt) + 0.5);
+            MoveToEx(dc, pl + (int)(lx * (pr - pl) + 0.5), pb - (int)((ly - yMin) * (pb - pt) + 0.5), nullptr); LineTo(dc, px, py);
+            MoveToEx(dc, px, py, nullptr); LineTo(dc, pl + (int)(rx * (pr - pl) + 0.5), pb - (int)((ry - yMin) * (pb - pt) + 0.5));
+            SelectObject(dc, op);
+            DeleteObject(lp);
+        }
+        int gxp = pl + (int)(gx * (pr - pl) + 0.5), gyp = pb - (int)((gy - yMin) * (pb - pt) + 0.5);
+        FillC(dc, RECT{ gxp - 5, gyp - 5, gxp + 6, gyp + 6 }, RGB(150, 156, 168));
+        FrameC(dc, RECT{ gxp - 5, gyp - 5, gxp + 6, gyp + 6 }, RGB(80, 84, 92));
+    }
+
+    // 固定端点与中间点
+    int e0y = pb - (int)((0.0 - yMin) * (pb - pt) + 0.5);
+    int e1y = pb - (int)((1.0 - yMin) * (pb - pt) + 0.5);
+    FillC(dc, RECT{ pl - 3, e0y - 3, pl + 4, e0y + 4 }, C_ACCENT);
+    FillC(dc, RECT{ pr - 3, e1y - 3, pr + 4, e1y + 4 }, C_ACCENT);
+    for (size_t i = 0; i < g.ptEdit.size(); i++) {
+        int px = pl + (int)(g.ptEdit[i].x * (pr - pl) + 0.5);
+        int py = pb - (int)((g.ptEdit[i].y - yMin) * (pb - pt) + 0.5);
+        bool sel = ((int)i == g.ptSel);
+        bool hov = ((int)i == hoverIdx);
+        int r = sel ? 6 : (hov ? 5 : 4);
+        FillC(dc, RECT{ px - r, py - r, px + r + 1, py + r + 1 }, sel ? RGB(255, 240, 150) : RGB(255, 208, 96));
+        FrameC(dc, RECT{ px - r, py - r, px + r + 1, py + r + 1 }, sel ? RGB(255, 255, 255) : RGB(60, 44, 16));
+    }
+    RestoreDC(dc, saved);
+
+    // 画布底部信息（自动换行，避免右侧被截断）
+    int iy = pb + 22;
+    std::wstring l1 = WFormat(L"中间点 %d/32 · ", (int)g.ptEdit.size());
+    if (g.ptSel >= 0 && g.ptSel < (int)g.ptEdit.size())
+        l1 += WFormat(L"选中点 %d (%.1f%%, %.1f%%)", g.ptSel + 1, g.ptEdit[g.ptSel].x * 100.0, g.ptEdit[g.ptSel].y * 100.0);
+    else l1 += L"未选中";
+    int yAfter = DrawWrapText(dc, RECT{ rc.left + 8, iy, rc.right - 8, rc.bottom - 4 }, l1,
+                              C_TEXT, g_fXS, 15);
+    bool ctrlHeld = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    std::wstring l2 = g.ptAddMode
+        ? (g.ptCtrlHold ? L"Ctrl 连续加点中：点击空白处继续添加，松开 Ctrl 退出"
+                        : (hasGhost ? WFormat(L"灰点预览：点击将添加 (%.1f%%, %.1f%%)，加完自动关闭", gx * 100.0, gy * 100.0) : L"添加点已开启：点击空白处添加一个点后自动关闭，再点按钮可取消"))
+        : (ctrlHeld ? L"按住 Ctrl：在空白处左键连续加点，松开 Ctrl 自动退出"
+                    : L"拖点/选点 · 点“添加点”或 Ctrl+左键 加点 · Ctrl+Z/Y 撤销");
+    DrawWrapText(dc, RECT{ rc.left + 8, yAfter + 1, rc.right - 8, rc.bottom - 4 }, l2,
+                 g.ptAddMode ? RGB(175, 182, 196) : C_DIM, g_fXS, 15);
 }
 
 static void PaintModal(HDC dc) {
@@ -2037,9 +2310,12 @@ static void PaintModal(HDC dc) {
     int n = (int)g.fields.size();
     for (int i = 0; i < n; i++) {
         const Field& f = g.fields[(size_t)i];
+        if (!f.visible) continue;
         RECT lr;
         if (g.modal == M_BPM) {
             lr = RECT{ f.r.left - 96, f.r.top, f.r.left - 6, f.r.bottom };
+        } else if (g.modal == M_EVPOINTS) {
+            lr = RECT{ f.r.left - 108, f.r.top, f.r.left - 8, f.r.bottom };
         } else {
             lr = RECT{ g.rcModal.left + 14, f.r.top, f.r.left - 8, f.r.bottom };
         }
@@ -2057,11 +2333,24 @@ static void PaintModal(HDC dc) {
         DrawTextClip(dc, g.rcMetaBgText, bt, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fUi);
     }
     if (g.modal == M_LOUD) {
-        DrawTextClip(dc, g.rcLoudHint, L"1 帧 = 1 ms；起止帧都包含；dB 正数更响、负数更轻（−60~+24）；可用“填入当前帧/全曲”快捷填写", C_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fS);
+        DrawWrapText(dc, g.rcLoudHint, L"1 帧 = 1 ms；起止帧都包含；dB 正数更响、负数更轻（−60~+24）；可用“填入当前帧/全曲”快捷填写", C_DIM, g_fS, 18);
     }
     if (g.modal == M_HITVOL) {
-        RECT hr = { g.rcModal.left + 16, g.rcModal.top + 52 + n * 32 + 6, g.rcModal.right - 16, g.rcModal.top + 52 + n * 32 + 28 };
-        DrawTextClip(dc, hr, L"预览时按键打击音效音量：0=静音，100=原始，200=两倍；确定后立即试听", C_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fS);
+        RECT hr = { g.rcModal.left + 16, g.rcModal.top + 52 + n * 32 + 6, g.rcModal.right - 16, g.rcModal.top + 52 + n * 32 + 46 };
+        DrawWrapText(dc, hr, L"预览时按键打击音效音量：0=静音，100=原始，200=两倍；确定后立即试听", C_DIM, g_fS, 18);
+    }
+    if (g.modal == M_FIT) {
+        RECT hr = { g.rcModal.left + 16, g.rcModal.top + 52 + n * 32 + 10, g.rcModal.right - 16, g.rcModal.bottom - 48 };
+        int y = hr.top;
+        y = DrawWrapText(dc, RECT{ hr.left, y, hr.right, hr.bottom },
+                         L"导出 chart.json / PEZ 时，表达式与点描述曲线会按此精度烘焙成多段线性标准事件（easingType=1），不再写入 curveMode / expr / curvePoints / curveInterp 等任何私有扩展字段，Phira / RPE 均可直接识别并正常播放；流速事件也会避开标准不支持的贝塞尔字段。",
+                         C_TEXT, g_fS, 18) + 6;
+        y = DrawWrapText(dc, RECT{ hr.left, y, hr.right, hr.bottom },
+                         L"误差上限 = 折线偏离原曲线的最大进度误差（占变化进度 0~100% 的百分点，范围 0.01~10.00，默认 0.5）。越小越接近原曲线、分段越多；越大分段越少。单个事件最多 512 段，时间按 1/9600 拍对齐。",
+                         C_DIM, g_fS, 18) + 6;
+        DrawWrapText(dc, RECT{ hr.left, y, hr.right, hr.bottom },
+                     L"折线点描述按原始折点精确拆分，不受此误差值影响（只受 1/9600 拍量化影响）；导出后原曲线会变成标准分段事件，PEr 重新打开看到的是分段后的关键帧。",
+                     C_DIM, g_fS, 18);
     }
     if (g.modal == M_NOTE_ADD || g.modal == M_NOTE_EDIT) {
         if (!g.mbtns.empty()) {
@@ -2070,25 +2359,48 @@ static void PaintModal(HDC dc) {
         }
     }
     if (g.modal == M_BPM) {
-        RECT hint = { g.rcModal.left + 16, g.rcModal.bottom - 41, g.rcModal.right - 250, g.rcModal.bottom - 12 };
-        DrawTextClip(dc, hint, L"起始帧 = 该 BPM 生效那一帧（1 帧 = 1 ms；offset 保持 0 与音频同起同止）", C_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fS);
+        RECT hint = { g.rcModal.left + 16, g.rcModal.bottom - 61, g.rcModal.right - 250, g.rcModal.bottom - 8 };
+        DrawWrapText(dc, hint, L"起始帧 = 该 BPM 生效那一帧（1 帧 = 1 ms；offset 保持 0 与音频同起同止）", C_DIM, g_fS, 18);
     }
     if (g.modal == M_EVENT_ADD || g.modal == M_EVENT_EDIT) {
-        // v14：右侧实时预览 + 下方五行字段说明（完整语法见帮助 F1）
+        // 右侧实时预览 + 下方字段说明（完整语法见帮助 F1）
         PaintEventPreview(dc);
         static const wchar_t* kEvHints[5] = {
-            L"缓动 1~29 = 预设曲线，例如 1 线性、2 正弦缓出、5 二次缓入、20 回弹、24 弹性、26 弹跳、29 弹性缓入缓出；缓动填 0 或负数 = 贝塞尔。",
-            L"贝塞尔：一条三次贝塞尔曲线，P0(0,0) 与 P3(1,1) 固定，P1(x1,y1)、P2(x2,y2) 是两个控制点；x=时间进度，y=缓动进度（可超出 0~1 做回弹）。改动任一字段，右侧预览实时重画（黄点=P1/P2）。",
-            L"曲线表达式（留空 = 不用；填了优先于缓动/贝塞尔）：变量 p∈[0,1] 为时间进度，式子结果 = 缓动进度。支持 + - * / % ^、括号、隐式乘法 2p、一元 ±!、比较 < <= > >= == !=、&& ||、cond?a:b；",
+            L"三种变化曲线用勾选切换：内置缓动（1~29，填 0 才展开贝塞尔一行）、表达式 y=f(x)、点描述（点“编辑点曲线…”单独窗口）。",
+            L"贝塞尔（内置缓动填 0）：P0(0%,0%) 与 P3(100%,100%) 固定，一行填 x1,y1,x2,y2（0~1），例 0.25,0.1,0.25,1。",
+            L"表达式：x 为时间 0~100%，y 为变化进度 0~100%；支持 + - * / % ^、括号、隐式乘法 2x、比较、&& ||、cond?a:b。",
             L"函数 sin cos tan asin acos atan atan2 sinh cosh tanh exp ln lg log2 sqrt cbrt abs sign floor ceil round trunc fract tri deg rad min max pow mod hypot step smoothstep lerp clamp if，常量 pi tau e phi。",
-            L"例：p*p、1-(1-p)^3、sin(p*pi/2)、0.5-0.5*cos(pi*p)、smoothstep(0,1,p)、if(p<0.5,2*p*p,1-2*(1-p)^2)。写错时预览下方红字指出原因，“确定”会拦下且不关对话框。",
+            L"例：x、100*(1-(1-x/100)^3)、100*sin(x/100*pi/2)、50-50*cos(pi*x/100)、smoothstep(0,100,x)。写错时预览下方红字指出原因，“确定”会拦下。右侧预览框内可用鼠标滚轮连续平滑地上下平移纵轴（不限制范围），查看超出 0~100% 的回弹/过冲部分。",
         };
-        int hy = g.rcModal.top + 52 + n * 32 + 2;
+        int visN = 0;
+        for (size_t k = 0; k < g.fields.size(); k++) if (g.fields[k].visible) visN++;
+        int leftBottom = g.rcModal.top + 52 + visN * 32 + 40;
+        int prevBottom = g.rcEvPrev.bottom;
+        int hy = ((leftBottom > prevBottom) ? leftBottom : prevBottom) + 6;
         for (int k = 0; k < 5; k++) {
-            RECT hr = { g.rcModal.left + 14, hy + k * 21, g.rcModal.right - 20, hy + k * 21 + 21 };
-            if (hr.bottom > g.rcModal.bottom - 44) break;
-            DrawTextClip(dc, hr, kEvHints[k], C_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fXS);
+            if (hy + 18 > g.rcModal.bottom - 46) break;
+            RECT hr = { g.rcModal.left + 14, hy, g.rcModal.right - 20, g.rcModal.bottom - 46 };
+            hy = DrawWrapText(dc, hr, kEvHints[k], C_DIM, g_fXS, 18) + 2;
         }
+    }
+    if (g.modal == M_EVPOINTS) {
+        PaintPtPreview(dc);
+        int rx = g.rcPtPrev.right + 24;
+        int right = g.rcModal.right - 20;
+        int bottom = g.rcModal.bottom - 54;
+        int ty = g.rcModal.top + 64 + 42 + 46 + 76;
+        std::wstring sum = WFormat(L"中间点：%d / 32（共 %d 个点，%s）", (int)g.ptEdit.size(), (int)g.ptEdit.size() + 2,
+                                   g.ptInterp ? L"折线连接" : L"多项式曲线");
+        ty = DrawWrapText(dc, RECT{ rx, ty, right, bottom }, sum, C_TEXT, g_fS, 20) + 2;
+        ty = DrawWrapText(dc, RECT{ rx, ty, right, bottom },
+                          g.ptSel >= 0 ? WFormat(L"已选中：点 %d（可在画布内拖动）", g.ptSel + 1) : L"未选中点：在预览里点击任意中间点可选中并拖动",
+                          C_DIM, g_fS, 20) + 8;
+        ty = DrawWrapText(dc, RECT{ rx, ty, right, bottom },
+                          L"点“添加点”后按钮亮起，点击预览加一个点后自动关闭；再点按钮取消。按住 Ctrl 在预览左键可连续加点，松开 Ctrl 退出。",
+                          C_DIM, g_fS, 20) + 8;
+        DrawWrapText(dc, RECT{ rx, ty, right, bottom },
+                     L"固定端点 (0%,0%) 与 (100%,100%) 不可拖动；窗口内 Ctrl+Z / Ctrl+Y 可撤销 / 重做加点、删点、拖点和切换连接方式。",
+                     C_DIM, g_fS, 20);
     }
     PaintBtns(dc, g.mbtns);
 }
@@ -2124,7 +2436,7 @@ static void PaintRight(HDC dc) {
                      FmtNum(L.zOrder).c_str(), FmtNum(L.bpmFactor).c_str());
         s += WFormat(L"\n偏移 %d ms | 时长 %.3fs（%d 帧）", (int)floor(g.chart.offset + 0.5),
                      AudioDuration(), MaxFrame());
-        DrawT(dc, info, s, C_TEXT, DT_LEFT | DT_TOP | DT_END_ELLIPSIS, g_fS);
+        DrawWrapText(dc, info, s, C_TEXT, g_fS, 18);
     }
 }
 
@@ -2286,6 +2598,21 @@ void PaintAll(HDC dc) {
         if (tip) {
             int tw = TextW(dc, *tip, g_fUi) + 18;
             int th = 26;
+            bool multi = false;
+            int calcW = 0, calcH = 0;
+            int maxW = g.W - 24;
+            if (tw > maxW) {
+                multi = true;
+                HFONT of = (HFONT)SelectObject(dc, g_fUi);
+                RECT cr = { 0, 0, maxW - 18, 0 };
+                DrawTextW(dc, tip->c_str(), -1, &cr, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+                SelectObject(dc, of);
+                calcW = cr.right;
+                calcH = cr.bottom;
+                if (calcW < 60) calcW = 60;
+                tw = calcW + 18;
+                th = calcH + 12;
+            }
             int tx = g.lastMouse.x + 14, ty = g.lastMouse.y + 20;
             if (tx + tw > g.W - 4) tx = g.W - 4 - tw;
             if (ty + th > g.H - 4) ty = g.lastMouse.y - th - 8;
@@ -2294,7 +2621,16 @@ void PaintAll(HDC dc) {
             RECT trr = { tx, ty, tx + tw, ty + th };
             FillC(dc, trr, RGB(44, 38, 22));
             FrameC(dc, trr, RGB(255, 210, 110));
-            DrawT(dc, trr, *tip, RGB(255, 232, 170), DT_CENTER | DT_VCENTER | DT_SINGLELINE, g_fUi);
+            if (multi) {
+                RECT ir = { tx + 9, ty + 6, tx + 9 + calcW, ty + 6 + calcH };
+                HFONT of = (HFONT)SelectObject(dc, g_fUi);
+                SetTextColor(dc, RGB(255, 232, 170));
+                SetBkMode(dc, TRANSPARENT);
+                DrawTextW(dc, tip->c_str(), -1, &ir, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+                SelectObject(dc, of);
+            } else {
+                DrawT(dc, trr, *tip, RGB(255, 232, 170), DT_CENTER | DT_VCENTER | DT_SINGLELINE, g_fUi);
+            }
             g.tipRect = trr;
         }
     }

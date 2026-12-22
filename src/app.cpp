@@ -13,7 +13,7 @@ App::App()
     : hwnd(nullptr), W(1366), H(740), chartRev(1), ccRev(0), dirty(false),
       fpA(0), fpB(0), baseFpA(0), baseFpB(0), audioFpA(0), audioFpB(0),
       baseAudioFpA(0), baseAudioFpB(0), srcAudioFpA(0), srcAudioFpB(0), lastAddType(1),
-      loading(false), loadProgress(0), playing(false), playSpeed(1.0), hitVolume(1.0), follow(true), playTime(0), lastHitAudio(0),
+      loading(false), loadProgress(0), playing(false), playSpeed(1.0), hitVolume(1.0), fitTolPct(0.5), follow(true), playTime(0), lastHitAudio(0),
       frame(0), viewStart(0), pxPerSec(100.0), snapOn(false),
       selKind(0), selLine(0), selLayer(0), selTrack(0), selEvIdx(-1), selNoteIdx(-1),
       activeBox(0), dragFieldIdx(-1),
@@ -38,6 +38,10 @@ App::App()
     memset(&rcHelpTrack, 0, sizeof(rcHelpTrack));
     memset(&rcHelpThumb, 0, sizeof(rcHelpThumb));
     memset(&rcEvPrev, 0, sizeof(rcEvPrev));
+    memset(&rcPtPrev, 0, sizeof(rcPtPrev));
+    ptSel = -1; ptInterp = 1; ptAddMode = false; ptCtrlHold = false; ptDrag = false; ptDragChanged = false; ptDragIdx = -1;
+    ptDragOffX = ptDragOffY = 0;
+    evPrevYMin = ptPrevYMin = 0.0;
     chart.NewDefault(L"未命名谱面");
     FpRecomputeAll();
     SetFpBaseline();
@@ -159,6 +163,8 @@ static Fp128 FpOfEv(const Line& L, int ly, int tr, const Ev& ev) {
     h.I(ev.easing); h.I(ev.bez ? 1 : 0);
     h.D(ev.bz[0], kFpVal); h.D(ev.bz[1], kFpVal); h.D(ev.bz[2], kFpVal); h.D(ev.bz[3], kFpVal);
     h.S(ev.expr);
+    h.I(ev.curve); h.I(ev.pointInterp); h.I((long long)ev.cpts.size());
+    for (size_t k = 0; k < ev.cpts.size(); k++) { h.D(ev.cpts[k].x, kFpVal); h.D(ev.cpts[k].y, kFpVal); }
     return h.out();
 }
 static Fp128 FpOfLineFull(const Line& L) {
@@ -1071,6 +1077,7 @@ bool BoxApplyText(int id, const std::wstring& text) {
             int nv = ParseI(text, ev.bez ? 0 : ev.easing);
             if (nv < 0) nv = 0;
             if (nv > 29) nv = 29;
+            cp.curve = CM_EASE;
             if (nv == 0) { if (!cp.bez) { cp.bez = true; cp.easing = 1; cp.bz[0] = 0.5f; cp.bz[1] = 0; cp.bz[2] = 0.5f; cp.bz[3] = 1; } }
             else { cp.bez = false; cp.easing = nv; }
         }
@@ -1109,6 +1116,14 @@ void CommitBox() {
     if (id >= BX_FIELD0) {
         int fi = id - BX_FIELD0;
         if (fi >= 0 && fi < (int)g.fields.size()) g.fields[fi].text = t;
+        if ((g.modal == M_EVENT_ADD || g.modal == M_EVENT_EDIT) && fi == 5) {
+            UpdateEvFieldVisibility();
+            LayoutModal();
+        }
+        if (g.modal == M_EVPOINTS && fi >= 0 && fi < 2) {
+            SyncPtFieldsToDraft();
+            Refresh();
+        }
     } else if (t != BoxGetText(id)) {
         BoxApplyText(id, t);                // 内容没改就不应用（不跳帧、不滚动、不产生撤销步）
     }
@@ -1153,6 +1168,7 @@ void StepBox(int id, int dir) {
     if (id >= BX_FIELD0) {
         int fi = id - BX_FIELD0;
         if (fi >= 0 && fi < (int)g.fields.size()) g.fields[fi].text = t;
+        if (g.modal == M_EVPOINTS) SyncPtFieldsToDraft();   // 箭头微调 X/Y 也立刻更新点并进入撤销栈
     } else {
         BoxApplyText(id, t);
     }
@@ -1460,7 +1476,7 @@ static void MetaResetImage(bool isCover) {
 }
 
 std::string JsonTextOfChart() {
-    Json j = ChartToJson(g.chart);
+    Json j = ChartToJson(g.chart, g.fitTolPct);
     return WriteJson(j, true);
 }
 
@@ -1725,7 +1741,7 @@ void CmdSaveAs() {
     if (g.activeBox) CommitBox();
     std::wstring out = DefaultSaveDir() + L"\\" + DefaultSaveBase() + L".pez";
     if (!DlgSave(g.hwnd, out,
-                 L"Phira 谱面包 (*.pez)\0*.pez\0ZIP 谱面包 (*.zip)\0*.zip\0RPE 谱面 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0",
+                 L"Phira 谱面包 (*.pez)\0*.pez\0ZIP 谱面包 (*.zip)\0*.zip\0Phira 谱面 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0",
                  L"pez")) return;
     if (ExtLower(out) != L".json" && ExtLower(out) != L".zip" && ExtLower(out) != L".pez") {
         // 其余扩展名仍按谱面包写出（用户明确输入的名称）
@@ -1744,7 +1760,7 @@ void CmdSave() {
     if (g.filePath.empty()) {
         std::wstring out = DefaultSaveDir() + L"\\" + DefaultSaveBase() + L".pez";
         if (!DlgSave(g.hwnd, out,
-                     L"Phira 谱面包 (*.pez)\0*.pez\0ZIP 谱面包 (*.zip)\0*.zip\0RPE 谱面 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0",
+                     L"Phira 谱面包 (*.pez)\0*.pez\0ZIP 谱面包 (*.zip)\0*.zip\0Phira 谱面 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0",
                      L"pez")) return;
         int cnt = 0;
         if (!SaveChartToPath(out, true, &cnt)) { Notice(L"保存失败：" + out, 5000); return; }
@@ -2324,12 +2340,35 @@ void AddField(const std::wstring& label, const std::wstring& text, int mode, boo
     g.fields.push_back(f);
 }
 
+bool ParseBezierPacked(const std::wstring& in, float out[4]) {
+    std::wstring s = in;
+    for (size_t i = 0; i < s.size(); i++) {
+        wchar_t c = s[i];
+        if (c == L',' || c == L'，' || c == L';' || c == L'；' || c == L'/' || c == L' ' || c == L'\t') s[i] = L' ';
+    }
+    size_t i = 0;
+    for (int k = 0; k < 4; k++) {
+        while (i < s.size() && s[i] == L' ') i++;
+        if (i >= s.size()) return false;
+        wchar_t* endp = nullptr;
+        double v = wcstod(s.c_str() + i, &endp);
+        if (!endp || endp == s.c_str() + i) return false;
+        out[k] = (float)v;
+        i = (size_t)(endp - s.c_str());
+        if (i < s.size() && s[i] != L' ') return false;
+    }
+    while (i < s.size() && s[i] == L' ') i++;
+    return i >= s.size();
+}
+
 void OpenModal(int kind, const std::wstring& title) {
-    if (g.modal != M_NONE) ModalCancel();
-    g.modal = kind;
-    g.modalTitle = title;
+    // 切换模态框时静默清理旧状态（M_EVPOINTS 的取消返回逻辑由 ModalCancel 单独处理）
+    if (g.activeBox >= BX_FIELD0) { int id = g.activeBox; g.activeBox = 0; BoxEnd(g.boxEd[id]); }
+    g.modal = M_NONE;
     g.fields.clear();
     g.mbtns.clear();
+    g.modal = kind;
+    g.modalTitle = title;
     g.focusField = 0;
     g.caret = 0;
     g.activeBox = 0;
@@ -2341,11 +2380,28 @@ void OpenModal(int kind, const std::wstring& title) {
     LayoutModal();
     g.tipVisible = false;
     g.hoverBtn = 0;
-    if (g.modal != M_HELP && !g.fields.empty()) BeginBoxEdit(BX_FIELD0, -1, false);
+    if (g.modal != M_HELP && !g.fields.empty()) {
+        int first = -1;
+        for (int i = 0; i < (int)g.fields.size(); i++) if (g.fields[(size_t)i].visible) { first = i; break; }
+        if (first >= 0) BeginBoxEdit(BX_FIELD0 + first, -1, false);
+    }
     Refresh();
 }
 
 void ModalCancel() {
+    if (g.modal == M_EVPOINTS) {
+        // 取消点曲线窗口：丢弃草稿修改，回到事件对话框（保留其它字段不变）
+        if (g.ptDrag) { g.ptDrag = false; g.ptDragIdx = -1; ReleaseCapture(); }
+        g.ptAddMode = false;
+        g.ptCtrlHold = false;
+        g.ptDragChanged = false;
+        g.ptUndo.clear();
+        g.ptRedo.clear();
+        if (g.activeBox >= BX_FIELD0) { int id = g.activeBox; g.activeBox = 0; BoxEnd(g.boxEd[id]); }
+        g.activeBox = 0;
+        OpenEventDialogFromDraft();
+        return;
+    }
     if (g.activeBox >= BX_FIELD0) { int id = g.activeBox; g.activeBox = 0; BoxEnd(g.boxEd[id]); }
     bool wasMeta = (g.modal == M_META);
     g.modal = M_NONE;
@@ -2400,22 +2456,16 @@ void BuildModalFields() {
             break;
         }
         case M_EVENT_ADD: {
-            double b0 = BeatOfFrame(g.frame);
-            double bpm = g.cc.tempo.BpmAtBeat(b0 > 0 ? b0 : 0);
-            if (bpm < 1) bpm = 120.0;
-            int defEnd = FrameOfBeat(b0 + 60.0 / bpm);
+            const Ev& ev = g.editingEvTmp;
             AddField(L"轨道（1透 2X 3Y 4转 5速）", WFormat(L"%d", g.evTrackSel + 1), BM_INT, false);
-            AddField(L"起始帧（1 ms/帧）", WFormat(L"%d", g.frame), BM_INT, false);
-            AddField(L"结束帧（1 ms/帧）", WFormat(L"%d", defEnd), BM_INT, false);
-            double defV = (g.evTrackSel == TR_ALPHA) ? 255.0 : (g.evTrackSel == TR_SPEED ? 10.0 : 0.0);
-            AddField(L"起始值", FmtNum(defV), BM_DOT, true);
-            AddField(L"结束值", FmtNum(defV), BM_DOT, true);
-            AddField(L"缓动 1~29（0 = 贝塞尔）", L"1", BM_INT, false);
-            AddField(L"贝塞尔 x1", L"0.5", BM_DOT, false);
-            AddField(L"贝塞尔 y1", L"0", BM_DOT, true);
-            AddField(L"贝塞尔 x2", L"0.5", BM_DOT, false);
-            AddField(L"贝塞尔 y2", L"1", BM_DOT, true);
-            AddField(L"曲线表达式（留空=不用）", L"", BM_TEXT, false);
+            AddField(L"起始帧（1 ms/帧）", WFormat(L"%d", FrameOfBeat(ev.start)), BM_INT, false);
+            AddField(L"结束帧（1 ms/帧）", WFormat(L"%d", FrameOfBeat(ev.end)), BM_INT, false);
+            AddField(L"起始值", FmtNum(ev.s), BM_DOT, true);
+            AddField(L"结束值", FmtNum(ev.e), BM_DOT, true);
+            AddField(L"内置缓动 1~29（0 = 贝塞尔）", WFormat(L"%d", ev.bez ? 0 : ev.easing), BM_INT, false);
+            AddField(L"贝塞尔 x1, y1, x2, y2", WFormat(L"%s, %s, %s, %s", FmtNum(ev.bz[0]).c_str(), FmtNum(ev.bz[1]).c_str(), FmtNum(ev.bz[2]).c_str(), FmtNum(ev.bz[3]).c_str()), BM_TEXT, false);
+            AddField(L"表达式 y = f(x)（x: 0~100）", ev.expr, BM_TEXT, false);
+            UpdateEvFieldVisibility();
             break;
         }
         case M_EVENT_EDIT: {
@@ -2426,12 +2476,18 @@ void BuildModalFields() {
             AddField(L"结束帧（1 ms/帧）", WFormat(L"%d", FrameOfBeat(ev.end)), BM_INT, false);
             AddField(L"起始值", FmtNum(ev.s), BM_DOT, true);
             AddField(L"结束值", FmtNum(ev.e), BM_DOT, true);
-            AddField(L"缓动 1~29（0 = 贝塞尔）", WFormat(L"%d", ev.bez ? 0 : ev.easing), BM_INT, false);
-            AddField(L"贝塞尔 x1", FmtNum(ev.bz[0]), BM_DOT, false);
-            AddField(L"贝塞尔 y1", FmtNum(ev.bz[1]), BM_DOT, true);
-            AddField(L"贝塞尔 x2", FmtNum(ev.bz[2]), BM_DOT, false);
-            AddField(L"贝塞尔 y2", FmtNum(ev.bz[3]), BM_DOT, true);
-            AddField(L"曲线表达式（留空=不用）", ev.expr, BM_TEXT, false);
+            AddField(L"内置缓动 1~29（0 = 贝塞尔）", WFormat(L"%d", ev.bez ? 0 : ev.easing), BM_INT, false);
+            AddField(L"贝塞尔 x1, y1, x2, y2", WFormat(L"%s, %s, %s, %s", FmtNum(ev.bz[0]).c_str(), FmtNum(ev.bz[1]).c_str(), FmtNum(ev.bz[2]).c_str(), FmtNum(ev.bz[3]).c_str()), BM_TEXT, false);
+            AddField(L"表达式 y = f(x)（x: 0~100）", ev.expr, BM_TEXT, false);
+            UpdateEvFieldVisibility();
+            break;
+        }
+        case M_EVPOINTS: {
+            // 画布上已可视化显示全部点；右侧只放当前选中点的 X/Y 数值
+            if (g.ptSel >= 0 && g.ptSel < (int)g.ptEdit.size()) {
+                AddField(L"选中点 X%（0~100）", FmtNum(g.ptEdit[(size_t)g.ptSel].x * 100.0), BM_DOT, false);
+                AddField(L"选中点 Y%（0~100）", FmtNum(g.ptEdit[(size_t)g.ptSel].y * 100.0), BM_DOT, false);
+            }
             break;
         }
         case M_LINE: {
@@ -2473,6 +2529,10 @@ void BuildModalFields() {
             AddField(L"打击音效音量（% 0~200）", WFormat(L"%d", pct), BM_INT, false);
             break;
         }
+        case M_FIT: {
+            AddField(L"拟合误差上限（进度 %）", FmtNum(g.fitTolPct), BM_DOT, false);
+            break;
+        }
         case M_BPM: {
             for (size_t i = 0; i < g.bpmEdit.size(); i++) {
                 AddField(WFormat(L"BPM %d", (int)i + 1), FmtNum(g.bpmEdit[i].bpm), BM_DOT, false);
@@ -2502,6 +2562,166 @@ void CmdOpenNoteDialog(bool edit) {
     }
 }
 
+void UpdateEvFieldVisibility() {
+    if (g.fields.size() < 8) return;
+    int mode = g.editingEvTmp.curve;
+    bool ease = (mode == CM_EASE);
+    int ez = ParseI(g.fields[5].text, 1);
+    g.fields[6].visible = (ease && ez <= 0);
+    g.fields[7].visible = (mode == CM_EXPR);
+}
+
+static bool PtXNear(const std::vector<CurvePoint>& pts, int skip, double x) {
+    for (size_t i = 0; i < pts.size(); i++) {
+        if ((int)i == skip) continue;
+        if (fabs(pts[i].x - x) < 2e-4) return true;
+    }
+    return false;
+}
+
+// 取一个不与其它点 X 重合的坐标；若重合就在附近找最近的空位（避免确定时因重复 X 被拦下）
+static double FreePtX(const std::vector<CurvePoint>& pts, int skip, double x) {
+    x = ClampD(x, 0.001, 0.999);
+    if (!PtXNear(pts, skip, x)) return x;
+    for (int k = 1; k <= 400; k++) {
+        double step = k * 0.0005;
+        double a = x + step, b = x - step;
+        if (a <= 0.999 && !PtXNear(pts, skip, a)) return a;
+        if (b >= 0.001 && !PtXNear(pts, skip, b)) return b;
+    }
+    return x;
+}
+
+static void NormalizePtXs(std::vector<CurvePoint>& pts) {
+    for (size_t i = 0; i < pts.size(); i++) {
+        pts[i].x = ClampD(pts[i].x, 0.001, 0.999);
+        pts[i].y = ClampD(pts[i].y, 0.0, 1.0);
+    }
+    std::sort(pts.begin(), pts.end(), [](const CurvePoint& a, const CurvePoint& b) { return a.x < b.x; });
+    const double gap = 0.0005;
+    for (size_t i = 1; i < pts.size(); i++)
+        if (pts[i].x - pts[i - 1].x < gap) pts[i].x = pts[i - 1].x + gap;
+    if (!pts.empty() && pts.back().x > 0.999) {
+        pts.back().x = 0.999;
+        for (int i = (int)pts.size() - 2; i >= 0; i--)
+            if (pts[i].x > pts[i + 1].x - gap) pts[i].x = pts[i + 1].x - gap;
+    }
+}
+
+static PtSnapshot MakePtSnap() {
+    PtSnapshot s;
+    s.pts = g.ptEdit;
+    s.interp = g.ptInterp;
+    s.sel = g.ptSel;
+    return s;
+}
+
+static bool PtSnapEqual(const PtSnapshot& a, const PtSnapshot& b) {
+    if (a.interp != b.interp || a.sel != b.sel || a.pts.size() != b.pts.size()) return false;
+    for (size_t i = 0; i < a.pts.size(); i++)
+        if (fabs(a.pts[i].x - b.pts[i].x) > 1e-12 || fabs(a.pts[i].y - b.pts[i].y) > 1e-12) return false;
+    return true;
+}
+
+// 把一次点曲线操作前的快照压入窗口内部撤销栈（与整个事件对话框的撤销互不影响）
+static void PushPtUndoSnap(const PtSnapshot& before) {
+    if (PtSnapEqual(before, MakePtSnap())) return;
+    g.ptUndo.push_back(before);
+    if (g.ptUndo.size() > 100) g.ptUndo.erase(g.ptUndo.begin());
+    g.ptRedo.clear();
+}
+
+static void PushPtUndo() { PushPtUndoSnap(MakePtSnap()); }
+
+void SyncPtFieldsToDraft() {
+    if (g.modal != M_EVPOINTS) return;
+    if (g.ptSel < 0 || g.ptSel >= (int)g.ptEdit.size() || g.fields.size() < 2) return;
+    double x = ClampD(ParseD(g.fields[0].text, g.ptEdit[(size_t)g.ptSel].x * 100.0), 0.0, 100.0);
+    double y = ClampD(ParseD(g.fields[1].text, g.ptEdit[(size_t)g.ptSel].y * 100.0), 0.0, 100.0);
+    double nx = FreePtX(g.ptEdit, g.ptSel, x / 100.0);
+    double ny = y / 100.0;
+    if (fabs(nx - g.ptEdit[(size_t)g.ptSel].x) > 1e-12 || fabs(ny - g.ptEdit[(size_t)g.ptSel].y) > 1e-12) {
+        PushPtUndo();
+        g.ptEdit[(size_t)g.ptSel].x = nx;
+        g.ptEdit[(size_t)g.ptSel].y = ny;
+    }
+    g.fields[0].text = FmtNum(nx * 100.0);
+}
+
+static void RebuildPtModal() {
+    if (g.activeBox >= BX_FIELD0) { int id = g.activeBox; g.activeBox = 0; BoxEnd(g.boxEd[id]); }
+    g.activeBox = 0;
+    g.fields.clear();
+    g.mbtns.clear();
+    BuildModalFields();
+    LayoutModal();
+    Refresh();
+}
+
+static void ResetPtHistory() {
+    g.ptUndo.clear();
+    g.ptRedo.clear();
+}
+
+static void ApplyPtSnap(const PtSnapshot& s) {
+    g.ptEdit = s.pts;
+    g.ptInterp = s.interp ? 1 : 0;
+    g.ptSel = (s.sel >= 0 && s.sel < (int)g.ptEdit.size()) ? s.sel : -1;
+    g.ptAddMode = false;
+    g.ptCtrlHold = false;
+    g.ptDrag = false;
+    g.ptDragIdx = -1;
+    g.ptDragChanged = false;
+    RebuildPtModal();
+}
+
+static void PtUndo() {
+    if (g.ptUndo.empty()) { Notice(L"点曲线没有可撤销的操作", 1400); Refresh(); return; }
+    g.ptRedo.push_back(MakePtSnap());
+    PtSnapshot s = g.ptUndo.back();
+    g.ptUndo.pop_back();
+    ApplyPtSnap(s);
+    Notice(L"已撤销：点曲线操作（Ctrl+Y / Ctrl+Shift+Z 重做）", 1600);
+}
+
+static void PtRedo() {
+    if (g.ptRedo.empty()) { Notice(L"点曲线没有可重做的操作", 1400); Refresh(); return; }
+    g.ptUndo.push_back(MakePtSnap());
+    PtSnapshot s = g.ptRedo.back();
+    g.ptRedo.pop_back();
+    ApplyPtSnap(s);
+    Notice(L"已重做：点曲线操作", 1400);
+}
+
+static void SortPtDraft() {
+    std::stable_sort(g.ptEdit.begin(), g.ptEdit.end(), [](const CurvePoint& a, const CurvePoint& b) { return a.x < b.x; });
+}
+
+static int HitPtInPreview(POINT pt) {
+    RECT plot;
+    CurvePlotRectFor(g.rcPtPrev, &plot);
+    int best = -1, bestD = 11;   // 11px 命中半径
+    for (size_t i = 0; i < g.ptEdit.size(); i++) {
+        int px = plot.left + (int)(g.ptEdit[i].x * (plot.right - plot.left) + 0.5);
+        int py = plot.bottom - (int)((g.ptEdit[i].y - g.ptPrevYMin) * (plot.bottom - plot.top) + 0.5);
+        int dx = abs(px - pt.x), dy = abs(py - pt.y);
+        int d = dx > dy ? dx : dy;
+        if (d <= bestD) { bestD = d; best = (int)i; }
+    }
+    return best;
+}
+
+void OpenEventDialogFromDraft() {
+    if (g.evReturnEdit) {
+        g.editingEv = true;
+        OpenModal(M_EVENT_EDIT, L"编辑事件（帧）");
+    } else {
+        g.editingEv = false;
+        g.evTrackSel = ClampI(g.editingEvTmp.curve == CM_EASE ? g.evTrackSel : g.evTrackSel, 0, TR_COUNT - 1);
+        OpenModal(M_EVENT_ADD, WFormat(L"添加事件 — %s", TrackName(g.evTrackSel)));
+    }
+}
+
 void CmdOpenEventDialog(bool edit, int track) {
     if (g.activeBox) CommitBox();
     if (edit) {
@@ -2511,10 +2731,24 @@ void CmdOpenEventDialog(bool edit, int track) {
         g.selLine = li; g.selLayer = ly; g.selTrack = tr; g.selEvIdx = ei;
         g.editingEv = true;
         g.editingEvTmp = L.layers[(size_t)ly].tr[tr][(size_t)ei];
+        g.evReturnEdit = 1;
+        g.evPrevYMin = 0.0;
         OpenModal(M_EVENT_EDIT, L"编辑事件（帧）");
     } else {
         g.editingEv = false;
         g.evTrackSel = ClampI(track, 0, TR_COUNT - 1);
+        double b0 = BeatOfFrame(g.frame);
+        double bpm = g.cc.tempo.BpmAtBeat(b0 > 0 ? b0 : 0);
+        if (bpm < 1) bpm = 120.0;
+        Ev ev;
+        ev.start = b0;
+        ev.end = BeatOfFrame(FrameOfBeat(b0 + 60.0 / bpm));
+        double defV = (g.evTrackSel == TR_ALPHA) ? 255.0 : (g.evTrackSel == TR_SPEED ? 10.0 : 0.0);
+        ev.s = defV; ev.e = defV; ev.easing = 1; ev.curve = CM_EASE;
+        ev.bz[0] = 0.5f; ev.bz[1] = 0.0f; ev.bz[2] = 0.5f; ev.bz[3] = 1.0f;
+        g.editingEvTmp = ev;
+        g.evReturnEdit = 0;
+        g.evPrevYMin = 0.0;
         OpenModal(M_EVENT_ADD, WFormat(L"添加事件 — %s", TrackName(g.evTrackSel)));
     }
 }
@@ -2537,6 +2771,10 @@ void CmdOpenBpmDialog() {
     OpenModal(M_BPM, L"BPM 列表");
 }
 
+void CmdOpenFitDialog() {
+    if (g.activeBox) CommitBox();
+    OpenModal(M_FIT, L"曲线导出拟合精度（标准 chart.json）");
+}
 void CmdOpenHelp() { if (g.activeBox) CommitBox(); OpenModal(M_HELP, L"PhiraEditor 使用帮助"); }
 
 // ---------------------------------------------------------------- 模态框按钮
@@ -2560,19 +2798,76 @@ static void ReopenFirstField() {
 }
 
 void ModalTabField(int delta) {
-    int nf = (int)g.fields.size();
+    std::vector<int> vis;
+    for (int i = 0; i < (int)g.fields.size(); i++) if (g.fields[(size_t)i].visible) vis.push_back(i);
+    int nf = (int)vis.size();
     if (nf <= 0) return;
-    int cur = (g.activeBox >= BX_FIELD0) ? g.activeBox - BX_FIELD0 : -1;
+    int cur = -1;
+    for (int k = 0; k < nf; k++) if (vis[(size_t)k] == g.focusField) { cur = k; break; }
     int nx;
     if (cur < 0) nx = (delta >= 0) ? 0 : nf - 1;
     else nx = ((cur + delta) % nf + nf) % nf;
-    g.focusField = nx;
-    BeginBoxEdit(BX_FIELD0 + nx, -1, false);
+    g.focusField = vis[(size_t)nx];
+    BeginBoxEdit(BX_FIELD0 + g.focusField, -1, false);
     Refresh();
 }
 
 void ModalClickBtn(int id) {
     if (id == B_MODAL_CANCEL) { ModalCancel(); return; }
+    if (g.modal == M_EVPOINTS) {
+        if (id == B_PT_POLY || id == B_PT_LINE) {
+            if (g.activeBox >= BX_FIELD0) { CommitBox(); }
+            SyncPtFieldsToDraft();
+            int ni = (id == B_PT_POLY) ? 0 : 1;
+            if (ni != g.ptInterp) {
+                PushPtUndo();
+                g.ptInterp = ni;
+            }
+            RebuildPtModal();
+            return;
+        }
+        if (id == B_PT_ADD) {
+            if (g.activeBox >= BX_FIELD0) { CommitBox(); }
+            SyncPtFieldsToDraft();
+            g.ptAddMode = !g.ptAddMode;
+            g.ptCtrlHold = false;
+            RebuildPtModal();
+            return;
+        }
+        if (id == B_PT_DEL_SEL) {
+            if (g.activeBox >= BX_FIELD0) { CommitBox(); }
+            SyncPtFieldsToDraft();
+            if (g.ptSel >= 0 && g.ptSel < (int)g.ptEdit.size()) {
+                PushPtUndo();
+                g.ptEdit.erase(g.ptEdit.begin() + g.ptSel);
+                g.ptSel = -1;
+            }
+            RebuildPtModal();
+            return;
+        }
+    }
+    if (g.modal == M_EVENT_ADD || g.modal == M_EVENT_EDIT) {
+        if (id >= B_CURVE_EASE && id <= B_CURVE_POINTS) {
+            if (g.activeBox >= BX_FIELD0) CommitBox();
+            g.editingEvTmp.curve = id - B_CURVE_EASE;
+            UpdateEvFieldVisibility();
+            LayoutModal();
+            Refresh();
+            return;
+        }
+        if (id == B_EV_PT_EDIT) {
+            if (g.activeBox >= BX_FIELD0) CommitBox();
+            g.evReturnEdit = (g.modal == M_EVENT_EDIT) ? 1 : 0;
+            g.ptEdit = g.editingEvTmp.cpts;
+            g.ptInterp = g.editingEvTmp.pointInterp;
+            g.ptSel = -1; g.ptAddMode = false; g.ptCtrlHold = false; g.ptDrag = false; g.ptDragIdx = -1;
+            g.ptDragChanged = false;
+            ResetPtHistory();
+            g.ptPrevYMin = 0.0;
+            OpenModal(M_EVPOINTS, L"点描述变化曲线（固定端点 (0%, 0%) → (100%, 100%)）");
+            return;
+        }
+    }
     if (id >= B_TYPE0 && id < B_TYPE0 + 4) {
         g.noteTypeSel = id - B_TYPE0;
         for (size_t i = 0; i < g.mbtns.size(); i++) {
@@ -2666,6 +2961,36 @@ static bool CheckEventExpr(const std::wstring& raw, std::wstring* cleaned) {
     return true;
 }
 
+static bool ReadEventCurveFields(Ev& ev) {
+    int mode = g.editingEvTmp.curve;
+    ev.curve = mode;
+    if (mode == CM_EASE) {
+        int ez = FieldI(5, 1);
+        if (ez <= 0) {
+            float bz[4];
+            if (!ParseBezierPacked(FieldStr(6), bz)) {
+                Notice(L"贝塞尔控制点格式错误：请填 4 个数 x1, y1, x2, y2（例如 0.5, 0, 0.5, 1）", 6000);
+                return false;
+            }
+            ev.bez = true; ev.easing = 1;
+            for (int k = 0; k < 4; k++) ev.bz[k] = bz[k];
+        } else {
+            ev.bez = false;
+            ev.easing = ClampI(ez, 1, 29);
+        }
+    } else if (mode == CM_EXPR) {
+        std::wstring ex = TrimExpr(FieldStr(7));
+        if (ex.empty()) { Notice(L"请填写表达式（y = f(x)，x 为 0~100% 的时间）", 5000); return false; }
+        if (!CheckEventExpr(ex, &ev.expr)) return false;
+        ev.bez = false; ev.easing = 1;
+    } else {
+        ev.bez = false; ev.easing = 1;
+        ev.pointInterp = (g.editingEvTmp.pointInterp != 0) ? 1 : 0;
+        ev.cpts = g.editingEvTmp.cpts;
+    }
+    return true;
+}
+
 void ModalSubmit() {
     if (g.activeBox >= BX_FIELD0) CommitBox();
     int li, ni;
@@ -2742,6 +3067,26 @@ void ModalSubmit() {
             Notice(WFormat(L"已修改音符：%s 帧 %d", NoteTypeName(type).c_str(), f0));
             break;
         }
+        case M_EVPOINTS: {
+            SyncPtFieldsToDraft();
+            std::vector<CurvePoint> pts = g.ptEdit;
+            if (pts.size() > 32) {
+                Notice(L"点描述最多 32 个中间点（共 34 个点，多项式次数 33）", 6000);
+                Refresh();
+                return;
+            }
+            NormalizePtXs(pts);
+            g.editingEvTmp.cpts = pts;
+            g.editingEvTmp.pointInterp = g.ptInterp ? 1 : 0;   // 关键：把折线/多项式选择写回事件草稿
+            g.editingEvTmp.curve = CM_POINTS;
+            g.ptAddMode = false;
+            g.ptCtrlHold = false;
+            g.ptDragChanged = false;
+            ResetPtHistory();
+            if (g.ptDrag) { g.ptDrag = false; g.ptDragIdx = -1; ReleaseCapture(); }
+            OpenEventDialogFromDraft();
+            return;
+        }
         case M_EVENT_ADD: {
             int track = ClampI(FieldI(0, 1) - 1, 0, TR_COUNT - 1);
             int f0 = FieldI(1, g.frame);
@@ -2754,16 +3099,7 @@ void ModalSubmit() {
             if (ev.end < ev.start) ev.end = ev.start;
             ev.s = FieldD(3, 0);
             ev.e = FieldD(4, ev.s);
-            int ez = FieldI(5, 1);
-            if (ez <= 0) {
-                ev.bez = true; ev.easing = 1;
-                ev.bz[0] = (float)FieldD(6, 0.5); ev.bz[1] = (float)FieldD(7, 0);
-                ev.bz[2] = (float)FieldD(8, 0.5); ev.bz[3] = (float)FieldD(9, 1);
-            } else {
-                ev.bez = false;
-                ev.easing = ClampI(ez, 1, 29);
-            }
-            if (!CheckEventExpr(FieldStr(10), &ev.expr)) { Refresh(); return; }   // v14：表达式有错就不关对话框
+            if (!ReadEventCurveFields(ev)) { Refresh(); return; }
             PushUndo(WFormat(L"添加%s事件（帧 %d）", TrackName(track), f0));
             std::vector<Ev>& v = g.chart.CurLayer().tr[track];
             v.push_back(ev);
@@ -2794,16 +3130,7 @@ void ModalSubmit() {
             if (ev.end < ev.start) ev.end = ev.start;
             ev.s = FieldD(3, ev.s);
             ev.e = FieldD(4, ev.e);
-            int ez = FieldI(5, ev.bez ? 0 : ev.easing);
-            if (ez <= 0) {
-                ev.bez = true; ev.easing = 1;
-                ev.bz[0] = (float)FieldD(6, ev.bz[0]); ev.bz[1] = (float)FieldD(7, ev.bz[1]);
-                ev.bz[2] = (float)FieldD(8, ev.bz[2]); ev.bz[3] = (float)FieldD(9, ev.bz[3]);
-            } else {
-                ev.bez = false;
-                ev.easing = ClampI(ez, 1, 29);
-            }
-            if (!CheckEventExpr(FieldStr(10), &ev.expr)) { Refresh(); return; }   // v14：表达式有错就不关对话框
+            if (!ReadEventCurveFields(ev)) { Refresh(); return; }
             PushUndo(L"修改事件属性");
             Ev oldEv = v[(size_t)e2];
             v.erase(v.begin() + e2);
@@ -2904,6 +3231,16 @@ void ModalSubmit() {
             g.hitSnd.Play(HS_CLICK, (float)g.hitVolume);   // 立刻试听当前音量
             Notice(WFormat(L"打击音效音量：%d%%", pct), 1800);
             Refresh();
+            break;
+        }
+        case M_FIT: {
+            double v = FieldD(0, g.fitTolPct);
+            if (!(v == v)) v = 0.5;
+            if (v < 0.01) v = 0.01;
+            if (v > 10.0) v = 10.0;
+            g.fitTolPct = v;
+            g.modal = M_NONE; g.activeBox = 0;
+            Notice(WFormat(L"曲线导出拟合误差上限：%.2f%%（越小越精确，分段越多）", v), 3500);
             break;
         }
         case M_BPM: {
@@ -3068,6 +3405,11 @@ void OnKeyDown(WPARAM vk, bool shift, bool ctrl) {
             }
             return;
         }
+        if (g.modal == M_EVPOINTS && ctrlDown && (vk == 'Z' || vk == 'Y')) {
+            if (g.activeBox) { if (g.activeBox >= BX_FIELD0) CommitBox(); else CancelBox(); }
+            if (vk == 'Y' || shiftDown) PtRedo(); else PtUndo();
+            return;
+        }
         if (g.activeBox) {
             int id = g.activeBox;
             if (vk == VK_ESCAPE) { CancelBox(); return; }
@@ -3190,6 +3532,16 @@ void OnKeyDown(WPARAM vk, bool shift, bool ctrl) {
     }
 }
 
+void OnKeyUp(WPARAM vk) {
+    if (g.modal == M_EVPOINTS && (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL)) {
+        if (g.ptCtrlHold && !CtrlDown()) {
+            g.ptCtrlHold = false;
+            g.ptAddMode = false;
+            Refresh();
+        }
+    }
+}
+
 void OnChar(wchar_t ch) {
     if (g.modal == M_HELP) return;
     if (!g.activeBox) return;
@@ -3242,6 +3594,63 @@ void OnLButtonDown(POINT pt) {
             if (hid > 0) { ModalClickBtn(hid); return; }
             if (!PtIn(g.rcModal, pt)) { ModalCancel(); return; }   // 点弹窗外关闭
             return;                                                  // 点帮助正文/空白：不关闭（方便拖滚动条）
+        }
+        if (g.modal == M_EVPOINTS && PtIn(g.rcPtPrev, pt)) {
+            RECT plot;
+            CurvePlotRectFor(g.rcPtPrev, &plot);
+            if (!PtIn(plot, pt)) return;
+            if (g.activeBox) CommitBox();
+            SyncPtFieldsToDraft();
+            double nx = (double)(pt.x - plot.left) / (plot.right - plot.left);
+            double ny = g.ptPrevYMin + (double)(plot.bottom - pt.y) / (plot.bottom - plot.top);
+            if (nx < 0) nx = 0; if (nx > 1) nx = 1;
+            if (ny < 0) ny = 0; if (ny > 1) ny = 1;
+            int hit = HitPtInPreview(pt);
+            bool ctrlDown = CtrlDown();
+            if (hit >= 0) {
+                // 点中已有中间点：选中并开始拖动（真正拖动后才写入撤销记录）
+                g.ptDragSnap = MakePtSnap();
+                g.ptDragChanged = false;
+                g.ptSel = hit;
+                RebuildPtModal();
+                g.ptDrag = true;
+                g.ptDragIdx = hit;
+                g.ptDragOffX = g.ptEdit[(size_t)hit].x - nx;
+                g.ptDragOffY = g.ptEdit[(size_t)hit].y - ny;
+                SetCapture(g.hwnd);
+                Refresh();
+                return;
+            }
+            if (g.ptAddMode || ctrlDown) {
+                if ((int)g.ptEdit.size() >= 32) {
+                    Notice(L"点描述最多 32 个中间点（共 34 个点，多项式次数 33）", 4500);
+                    Refresh();
+                    return;
+                }
+                PtSnapshot before = MakePtSnap();
+                double x = FreePtX(g.ptEdit, -1, nx), y = ClampD(ny, 0.0, 1.0);
+                g.ptEdit.push_back(CurvePoint(x, y));
+                SortPtDraft();
+                int idx = (int)g.ptEdit.size() - 1;
+                for (size_t i = 0; i < g.ptEdit.size(); i++)
+                    if (fabs(g.ptEdit[i].x - x) < 1e-12 && fabs(g.ptEdit[i].y - y) < 1e-12) { idx = (int)i; break; }
+                g.ptSel = idx;
+                PushPtUndoSnap(before);
+                if (ctrlDown) {
+                    // Ctrl+左键：进入连续加点状态，只要 Ctrl 不松手就保持开启
+                    g.ptAddMode = true;
+                    g.ptCtrlHold = true;
+                } else {
+                    // 按钮“添加点”：加完一个点自动关闭
+                    g.ptAddMode = false;
+                    g.ptCtrlHold = false;
+                }
+                RebuildPtModal();
+                return;
+            }
+            g.ptSel = -1;
+            RebuildPtModal();
+            return;
         }
         for (int i = (int)g.boxHits.size() - 1; i >= 0; i--) {
             const BoxHit& b = g.boxHits[(size_t)i];
@@ -3314,6 +3723,7 @@ void OnLButtonDown(POINT pt) {
             case B_BPM: CmdOpenBpmDialog(); break;
             case B_LOUD: CmdOpenLoudDialog(); break;
             case B_HITVOL: CmdOpenHitVolumeDialog(); break;
+            case B_FIT: CmdOpenFitDialog(); break;
             case B_HELP: CmdOpenHelp(); break;
             case B_PLAY: TogglePlay(); break;
             case B_SPDN: SetPlaySpeed(g.playSpeed - 0.05); break;
@@ -3587,10 +3997,26 @@ static void FinishDrag(bool moved) {
 }
 
 void OnLButtonUp(POINT pt) {
-    if (g.dragHelpScroll) {                // v14：松开帮助窗口的纵向滚动条滑块
+    if (g.dragHelpScroll) {                // 松开帮助窗口的纵向滚动条滑块
         g.dragHelpScroll = false;
         ReleaseCapture();
         Refresh();
+        return;
+    }
+    if (g.modal == M_EVPOINTS && g.ptDrag) {
+        // 结束拖动：按 x 重新排序并保持选中被拖的点
+        g.ptDrag = false;
+        double tx = g.ptEdit[(size_t)g.ptDragIdx].x, ty = g.ptEdit[(size_t)g.ptDragIdx].y;
+        SortPtDraft();
+        int ni = 0;
+        for (size_t i = 0; i < g.ptEdit.size(); i++) {
+            if (fabs(g.ptEdit[i].x - tx) < 1e-12 && fabs(g.ptEdit[i].y - ty) < 1e-12) { ni = (int)i; break; }
+        }
+        g.ptSel = ni;
+        g.ptDragIdx = -1;
+        g.ptDragChanged = false;
+        RebuildPtModal();
+        ReleaseCapture();
         return;
     }
     if (g.dragMode == 11) {
@@ -3764,6 +4190,31 @@ void OnMouseMove(POINT pt, bool capture) {
             if (sc > maxS) sc = maxS;
             if (sc != g.helpScroll) { g.helpScroll = sc; Refresh(); }
             return;
+        }
+        if (g.modal == M_EVPOINTS) {
+            if (g.ptDrag && g.ptDragIdx >= 0 && g.ptDragIdx < (int)g.ptEdit.size()) {
+                RECT plot;
+                CurvePlotRectFor(g.rcPtPrev, &plot);
+                double nx = (double)(pt.x - plot.left) / (plot.right - plot.left);
+                double ny = g.ptPrevYMin + (double)(plot.bottom - pt.y) / (plot.bottom - plot.top);
+                double nxv = FreePtX(g.ptEdit, g.ptDragIdx, nx + g.ptDragOffX);
+                double nyv = ClampD(ny + g.ptDragOffY, 0.0, 1.0);
+                if (fabs(nxv - g.ptEdit[(size_t)g.ptDragIdx].x) > 1e-12 || fabs(nyv - g.ptEdit[(size_t)g.ptDragIdx].y) > 1e-12) {
+                    if (!g.ptDragChanged) {
+                        PushPtUndoSnap(g.ptDragSnap);
+                        g.ptDragChanged = true;
+                    }
+                    g.ptEdit[(size_t)g.ptDragIdx].x = nxv;
+                    g.ptEdit[(size_t)g.ptDragIdx].y = nyv;
+                }
+                if (g.ptSel == g.ptDragIdx && g.fields.size() >= 2) {
+                    g.fields[0].text = FmtNum(g.ptEdit[(size_t)g.ptDragIdx].x * 100.0);
+                    g.fields[1].text = FmtNum(g.ptEdit[(size_t)g.ptDragIdx].y * 100.0);
+                }
+                Refresh();
+                return;
+            }
+            if (PtIn(g.rcPtPrev, pt)) { Refresh(); return; }   // 刷新灰色幽灵点/悬停高亮
         }
         if (g.dragMode == 11 && g.activeBox) {
             EditBox& e = g.boxEd[g.activeBox];
@@ -3985,6 +4436,19 @@ void OnMouseWheel(int delta, POINT pt, bool ctrl) {
         if (g.helpScroll < 0) g.helpScroll = 0;
         if (g.helpScroll > g.helpMaxScroll) g.helpScroll = g.helpMaxScroll;
         Refresh();
+        return;
+    }
+    if ((g.modal == M_EVENT_ADD || g.modal == M_EVENT_EDIT) && PtIn(g.rcEvPrev, pt)) {
+        // 变化曲线预览：滚轮按实际滚动量连续平滑平移纵轴（普通滚轮一格约 4%，触控板小步长也按比例），不限制范围
+        g.evPrevYMin += (double)delta / 120.0 * 0.04;
+        Refresh();
+        return;
+    }
+    if (g.modal == M_EVPOINTS) {
+        if (PtIn(g.rcPtPrev, pt)) {
+            g.ptPrevYMin += (double)delta / 120.0 * 0.04;
+            Refresh();
+        }
         return;
     }
     if (g.modal != M_NONE) return;

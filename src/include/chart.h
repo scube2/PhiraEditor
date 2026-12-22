@@ -1,5 +1,5 @@
 // ============================================================================
-//  chart.h — Phigros / RPE 谱面数据模型（多判定线 + 事件层 + 音符）
+//  chart.h — Phira 谱面数据模型（chart.json：沿用 RPE 字段约定，供 Phira 游玩的自制谱）
 //
 //  时间基准：RPE 以“拍 (beat)”为单位，拍↔秒由 TempoMap(BPMList) 换算；
 //  编辑器界面统一展示“帧”：1 帧 = 1 ms（frame f ↔ 秒 = f × 0.001），
@@ -19,16 +19,29 @@ static const double kBaseEndBeat = 9999.0;    // 新建判定线时垫底事件�
 // 事件轨道类型
 enum TrackKind { TR_ALPHA = 0, TR_MOVEX = 1, TR_MOVEY = 2, TR_ROTATE = 3, TR_SPEED = 4, TR_COUNT = 5 };
 
-// 一个事件（关键帧对：起点→终点 + 缓动 / 贝塞尔 / 自定义变化曲线表达式）
+// 变化曲线描述方式（三选一）
+enum CurveMode { CM_EASE = 0, CM_EXPR = 1, CM_POINTS = 2 };
+
+// 点描述曲线的中间点：x、y 都是 0~1 的归一化进度（界面按 0~100% 显示）
+struct CurvePoint {
+    double x, y;
+    CurvePoint() : x(0), y(0) {}
+    CurvePoint(double px, double py) : x(px), y(py) {}
+};
+
+// 一个事件（关键帧对：起点→终点 + 三种变化曲线描述之一）
 struct Ev {
     double start, end;     // 拍
     double s, e;           // 起始值 / 结束值
+    int curve;             // CurveMode：内置缓动 / 表达式 / 点描述
     int easing;            // 1..29；bez=true 时走贝塞尔
     bool bez;              // 是否贝塞尔（三次贝塞尔 P0(0,0) P1(x1,y1) P2(x2,y2) P3(1,1)）
     float bz[4];           // bezierPoints: x1,y1,x2,y2
     double easeL, easeR;   // easingLeft / easingRight（RPE 缓动区间，默认 0..1）
-    std::wstring expr;     // 自定义变化曲线表达式 f(p)（p∈[0,1] 为归一化时间，结果 = 缓动进度）；空 = 不用。非空时优先于缓动/贝塞尔
-    Ev() : start(0), end(0), s(0), e(0), easing(1), bez(false), easeL(0.0), easeR(1.0) {
+    std::wstring expr;     // 表达式 y=f(x)，x 时间 0~100%，y 变化进度 0~100%（旧 p 写法仍兼容）
+    int pointInterp;       // 0 = n+1 次多项式穿过 n+2 个点；1 = 点间折线（默认）
+    std::vector<CurvePoint> cpts;   // 中间点（不含固定端点 (0,0) 与 (1,1)），x 递增
+    Ev() : start(0), end(0), s(0), e(0), curve(CM_EASE), easing(1), bez(false), easeL(0.0), easeR(1.0), pointInterp(1) {
         bz[0] = bz[1] = bz[2] = bz[3] = 0;
     }
 };
@@ -121,7 +134,9 @@ double BeatFromTriple(double i, double n, double d);
 
 // chart.json（RPE 格式）读写
 bool ChartFromJson(const Json& root, Chart& c, std::wstring* err);
-Json ChartToJson(const Chart& c);
+// fitTolPct：导出拟合误差上限（占变化进度 0~100% 的百分点，默认 0.5，越小分段越密）
+// 表达式 / 点描述等扩展曲线在导出时会烘焙成 Phira 标准的多段线性事件，不再写出任何私有扩展字段。
+Json ChartToJson(const Chart& c, double fitTolPct = 0.5);
 
 // info.yml（Phira ChartInfo；v18 额外写出 background 字段供游玩背景使用）
 std::wstring WriteInfoYml(const Chart& c);

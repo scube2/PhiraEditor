@@ -247,7 +247,7 @@ static bool LexExpr(const std::wstring& src, std::vector<ExprTok>& out, std::wst
             i++;
             continue;
         }
-        err = L"不认识的字符「" + std::wstring(1, c) + L"」（只能用数字、p、字母函数名和 + - * / % ^ ( ) , ? : < > = ! & | 等）";
+        err = L"不认识的字符「" + std::wstring(1, c) + L"」（只能用数字、变量 x、字母函数名和 + - * / % ^ ( ) , ? : < > = ! & | 等）";
         return false;
     }
     ExprTok end; end.kind = 0;
@@ -422,16 +422,17 @@ struct ExprParser {
                 for (size_t k = 0; k < args.size(); k++) nodes[(size_t)n].ch.push_back(args[k]);
                 return n;
             }
-            // 变量 / 常量
-            if (nm == L"p" || nm == L"t" || nm == L"x") return Add(1, 0, 0);
+            // 变量 / 常量：x 为主变量（0~100%）；p / t 为旧谱面兼容（0~1）
+            if (nm == L"x") return Add(1, 0, 0);
+            if (nm == L"p" || nm == L"t") return Add(1, 1, 0);
             if (nm == L"pi") return Add(0, 0, kPi);
             if (nm == L"tau") return Add(0, 0, 2.0 * kPi);
             if (nm == L"e") return Add(0, 0, 2.71828182845904523536);
             if (nm == L"phi") return Add(0, 0, 1.61803398874989484820);
             if (nm == L"true") return Add(0, 0, 1.0);
             if (nm == L"false") return Add(0, 0, 0.0);
-            if (FindFn(nm)) { Fail(L"函数 " + nm + L" 后面要加括号，例如 " + nm + L"(p)"); return Add(0, 0, 0); }
-            Fail(L"未知名称 " + nm + L"（变量只有 p（也可写 t / x），常量有 pi、tau、e、phi；函数名后面要加括号）");
+            if (FindFn(nm)) { Fail(L"函数 " + nm + L" 后面要加括号，例如 " + nm + L"(x)"); return Add(0, 0, 0); }
+            Fail(L"未知名称 " + nm + L"（变量只有 x，常量有 pi、tau、e、phi；函数名后面要加括号）");
             return Add(0, 0, 0);
         }
         if (IsOp("(")) {
@@ -445,7 +446,7 @@ struct ExprParser {
             return v;
         }
         std::wstring bad = (tk.s.empty() ? std::wstring(L"?") : tk.s);
-        Fail(L"这里不该出现「" + bad + L"」：需要一个数、变量 p、函数或左括号 (");
+        Fail(L"这里不该出现「" + bad + L"」：需要一个数、变量 x、函数或左括号 (");
         return Add(0, 0, 0);
     }
 };
@@ -455,7 +456,7 @@ static double ExprEvalNode(const ExprProgram& pr, int idx, double p) {
     const ExprNode& n = pr.nodes[(size_t)idx];
     switch (n.kind) {
         case 0: return n.num;
-        case 1: return p;
+        case 1: return n.op == 1 ? p : p * 100.0;   // p/t 旧语义 0~1；x 新语义 0~100%
         case 2: {
             double a = ExprEvalNode(pr, n.ch[0], p);
             if (n.op == 1) return -a;
@@ -563,15 +564,67 @@ bool CompileExpr(const std::wstring& textIn, ExprProgram& out) {
     out.nodes = p.nodes;
     out.root = root;
     out.ok = true;
+    bool anyX = false, anyOld = false;
+    for (size_t k = 0; k < out.nodes.size(); k++) {
+        if (out.nodes[k].kind != 1) continue;
+        if (out.nodes[k].op == 0) anyX = true; else anyOld = true;
+    }
+    // 用了 x（或纯常量）按新的 0~100% 语义；只有写 p / t 的旧表达式才按 0~1 解释
+    out.usesX = anyX || !anyOld;
     out.err.clear();
     return true;
 }
 
-double CurveProgress(double p, int easing, bool bez, const float bz[4], const ExprProgram* expr) {
+double PointCurveEval(double p, const std::vector<CurvePoint>& pts, int interp) {
     if (p < 0) p = 0;
     if (p > 1) p = 1;
-    if (expr && expr->ok) {
+    if (pts.empty()) return p;
+    // 拖拽/编辑过程中点可能暂时乱序：拷贝一份按 x 排序后再求值
+    std::vector<CurvePoint> sp = pts;
+    std::stable_sort(sp.begin(), sp.end(), [](const CurvePoint& a, const CurvePoint& b) { return a.x < b.x; });
+    if (interp == 1) {
+        // 折线：起点 (0,0)、中间点、终点 (1,1) 直接连直线
+        double px = 0.0, py = 0.0;
+        for (size_t i = 0; i < sp.size(); i++) {
+            double x = sp[i].x, y = sp[i].y;
+            if (p <= x) {
+                double d = x - px;
+                return d > 1e-12 ? py + (y - py) * (p - px) / d : y;
+            }
+            px = x; py = y;
+        }
+        double d = 1.0 - px;
+        return d > 1e-12 ? py + (1.0 - py) * (p - px) / d : 1.0;
+    }
+    // 多项式：n 个中间点 + 2 个固定端点 → n+2 个点，唯一 n+1 次多项式穿过全部点（拉格朗日插值）
+    std::vector<CurvePoint> nd;
+    nd.reserve(sp.size() + 2);
+    nd.push_back(CurvePoint(0.0, 0.0));
+    for (size_t i = 0; i < sp.size(); i++) nd.push_back(sp[i]);
+    nd.push_back(CurvePoint(1.0, 1.0));
+    double y = 0.0;
+    for (size_t i = 0; i < nd.size(); i++) {
+        double term = nd[i].y;
+        for (size_t j = 0; j < nd.size(); j++) {
+            if (j == i) continue;
+            double dx = nd[i].x - nd[j].x;
+            if (fabs(dx) < 1e-15) continue;
+            term *= (p - nd[j].x) / dx;
+        }
+        y += term;
+    }
+    return y;
+}
+
+double CurveProgress(double p, int easing, bool bez, const float bz[4], const ExprProgram* expr,
+                     int curve, int pointInterp, const std::vector<CurvePoint>* pts) {
+    if (p < 0) p = 0;
+    if (p > 1) p = 1;
+    if (curve == CM_POINTS && pts) return PointCurveEval(p, *pts, pointInterp);
+    if (curve == CM_EXPR && expr && expr->ok) {
         double v = expr->Eval(p);
+        // x 语义：表达式返回 0~100% → 归一到 0~1；旧 p/t 语义直接按 0~1
+        if (expr->usesX) v /= 100.0;
         if (v == v && v <= 1e12 && v >= -1e12) return v;   // NaN / Inf 时退回下面的缓动
     }
     if (bez) return BezierCurve(p, bz);
@@ -628,8 +681,10 @@ static double SampleCEv(const CEv& e, double t) {
     if (p < 0) p = 0;
     if (p > 1) p = 1;
     double amt;
-    if (e.hasExpr) {
-        // 自定义表达式扩展：保留编辑器原有行为，按 easingLeft/Right 映射到 0..1 后求值
+    if (e.curve == CM_POINTS) {
+        amt = PointCurveEval(p, e.cpts, e.pointInterp);
+    } else if (e.curve == CM_EXPR && e.hasExpr) {
+        // 表达式扩展：按 easingLeft/Right 映射到 0..1 后求值
         double q = p;
         if (e.easeL > 1e-9 || e.easeR < 1.0 - 1e-9) {
             double span = e.easeR - e.easeL;
@@ -637,7 +692,7 @@ static double SampleCEv(const CEv& e, double t) {
             if (q < 0) q = 0;
             if (q > 1) q = 1;
         }
-        amt = CurveProgress(q, e.easing, false, e.bz, &e.expr);
+        amt = CurveProgress(q, e.easing, false, e.bz, &e.expr, CM_EXPR, 0, nullptr);
     } else if (e.bez) {
         // RPE Next：贝塞尔曲线不使用 easingLeft/easingRight
         amt = BezierCurve(p, e.bz);
@@ -675,7 +730,7 @@ static double TrackSum(const std::vector<CTrack>& tracks, double t) {
 static double IntegrateEv(const CEv& e, double a, double b) {
     double dur = b - a;
     if (dur <= 0) return 0.0;
-    if (!e.bez && e.easing == 1) return dur * (SampleCEv(e, a) + SampleCEv(e, b)) * 0.5;
+    if (e.curve == CM_EASE && !e.bez && e.easing == 1) return dur * (SampleCEv(e, a) + SampleCEv(e, b)) * 0.5;
     const int N = 20;
     double step = (b - a) / (double)N;
     double sum = 0;
@@ -759,10 +814,11 @@ static CEv MakeCEv(const Ev& ev, const TempoMap& tm, double factor) {
     c.eSec = tm.Sec(ev.end, factor);
     if (c.eSec < c.sSec) c.eSec = c.sSec;
     c.s = ev.s; c.e = ev.e; c.easing = ev.easing; c.bez = ev.bez;
+    c.curve = ev.curve; c.pointInterp = ev.pointInterp; c.cpts = ev.cpts;
     c.easeL = ev.easeL; c.easeR = ev.easeR;
     for (int i = 0; i < 4; i++) c.bz[i] = ev.bz[i];
     c.hasExpr = false;
-    if (!ev.expr.empty()) {
+    if (ev.curve == CM_EXPR && !ev.expr.empty()) {
         ExprProgram pr;
         if (CompileExpr(ev.expr, pr) && pr.ok) { c.hasExpr = true; c.expr = pr; }
     }
