@@ -50,6 +50,19 @@ double PointCurveEval(double p, const std::vector<CurvePoint>& pts, int interp);
 double CurveProgress(double p, int easing, bool bez, const float bz[4], const ExprProgram* expr,
                      int curve = CM_EASE, int pointInterp = 1, const std::vector<CurvePoint>* pts = nullptr);
 
+// ---- 噪域（blockAreaList）求值 ----
+// 返回归一化坐标系（左下 (0,0)，右上 (1,1)，y 向上）下按顺时针顺序的左下/右下/右上/左上角点。
+struct BlockEvalState {
+    // 与 Phigros PreviewBlockControl 对齐的阶段：0 无 / 1 预告(appear) / 2 预备(ready，激活前 0.5s) / 3 生效(enable) / 4 失效(disable)
+    bool visible;
+    bool active;        // enableTime <= t < disableTime
+    int state;
+    float alpha;
+    double x[4], y[4];
+    BlockEvalState() : visible(false), active(false), state(0), alpha(0) {}
+};
+BlockEvalState EvalBlockArea(const BlockArea& a, double sec, double aspect = 16.0 / 9.0);
+
 struct TempoMap {
     std::vector<double> beat, spb, sec;   // 各 BPM 段起点
     void Build(const std::vector<BpmEntry>& list);

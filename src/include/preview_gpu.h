@@ -14,6 +14,9 @@ bool PreviewGpuBegin(int w, int h);
 void PreviewGpuBackground();   // 绘制游玩背景（cover 裁切 + 压暗）；无背景时保持清屏色
 void PreviewGpuLine(float x1, float y1, float x2, float y2, float thick, float r, float g, float b, float a);
 void PreviewGpuRect(float x0, float y0, float x1, float y1, float r, float g, float b, float a);
+void PreviewGpuQuad(int tex, const float xs[4], const float ys[4], float r, float g, float b, float a);
+// 叠加一张与预览内区等大的预乘 alpha BGRA 覆盖层（噪域官方管线 CPU 渲染结果）
+void PreviewGpuOverlay(const unsigned char* premulBGRA, int w, int h);
 void PreviewGpuSprite(int tex, float cx, float cy, float w, float h, float deg, float alpha);
 void PreviewGpuSubSprite(int tex, float cx, float cy, float w, float h, float deg,
                          float u0, float v0, float u1, float v1, float r, float g, float b, float a);

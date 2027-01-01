@@ -13,4 +13,15 @@ build_tmp/
 Thumbs.db
 desktop.ini
 
-# 注意：third_party/audio_core/libaudio_core.a 和 release/ 下的文件需要提交到仓库，不要忽略。
+# 训练数据与临时文件
+third_party/keyframe_core/training/
+third_party/keyframe_core/snapshot_engine/
+chart_build_tmp/
+release/log/
+release/keyframe_core_*.dll
+build_current.log
+*.npy
+new_kf_block.txt
+test_kf_new.py
+
+# 注意：third_party/audio_core/libaudio_core.a 和 release/ 下的运行文件需要提交到仓库，不要忽略。

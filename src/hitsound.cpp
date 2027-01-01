@@ -288,3 +288,40 @@ void HitSoundPlayer::StopAll() {
         }
     }
 }
+// 把打击音按输出采样率重采样后直接混入主播放器缓冲，避免逐音符调用 waveOut API 的延迟
+void HitSoundMixInto(int16_t* dst, int frames, int sr, int ch, int offsetFrames, int kind, float gain) {
+    if (!dst || frames <= 0 || sr <= 0 || ch <= 0 || kind < 0 || kind >= HS_COUNT) return;
+    if (!g_bank.ready[kind] || g_bank.pcm[kind].empty()) return;
+    const std::vector<int16_t>& src = g_bank.pcm[kind];
+    int srcFrames = (int)(src.size() / 2);
+    if (srcFrames < 2) return;
+    double g = (double)g_bank.gain[kind] * (double)gain;
+    int outN = (int)((long long)srcFrames * (long long)sr / HS_RATE);
+    int jStart = offsetFrames < 0 ? -offsetFrames : 0;
+    for (int j = jStart; j < outN; j++) {
+        int df = offsetFrames + j;
+        if (df >= frames) break;
+        if (df < 0) continue;
+        double pos = (double)j * (double)HS_RATE / (double)sr;
+        int i0 = (int)pos;
+        if (i0 >= srcFrames - 1) break;
+        float f = (float)(pos - i0);
+        float l = (float)src[i0 * 2] * (1.0f - f) + (float)src[(i0 + 1) * 2] * f;
+        float r = (float)src[i0 * 2 + 1] * (1.0f - f) + (float)src[(i0 + 1) * 2 + 1] * f;
+        float m = (l + r) * 0.5f;
+        int16_t* p = dst + df * ch;
+        if (ch >= 2) {
+            float a = (float)p[0] + l * (float)g;
+            float b = (float)p[1] + r * (float)g;
+            p[0] = (int16_t)(a > 32767 ? 32767 : (a < -32768 ? -32768 : a));
+            p[1] = (int16_t)(b > 32767 ? 32767 : (b < -32768 ? -32768 : b));
+            for (int c = 2; c < ch; c++) {
+                float q = (float)p[c] + m * (float)g;
+                p[c] = (int16_t)(q > 32767 ? 32767 : (q < -32768 ? -32768 : q));
+            }
+        } else {
+            float q = (float)p[0] + m * (float)g;
+            p[0] = (int16_t)(q > 32767 ? 32767 : (q < -32768 ? -32768 : q));
+        }
+    }
+}

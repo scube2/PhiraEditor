@@ -19,7 +19,9 @@ enum SkinTex {
     SKIN_FLICK_MH = 6,
     SKIN_HOLD_MH  = 7,
     SKIN_HITFX = 8,
-    SKIN_COUNT = 9
+    SKIN_NOISE_ON = 9,    // 噪域激活贴图（noise_on.png，可选；缺失时用内置颜色）
+    SKIN_NOISE_OFF = 10,  // 噪域未激活贴图（noise_off.png，可选）
+    SKIN_COUNT = 11
 };
 
 struct NoteSkin {

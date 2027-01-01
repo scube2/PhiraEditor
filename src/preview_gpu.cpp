@@ -24,9 +24,10 @@ typedef HRESULT (WINAPI *PFN_D3DCOMPILE_LOCAL)(
     LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR, LPCSTR,
     UINT, UINT, ID3DBlob**, ID3DBlob**);
 
-static const int PG_TEX_WHITE = 9;
-static const int PG_TEX_BG = 10;
-static const int PG_TEX_COUNT = 11;
+static const int PG_TEX_WHITE = 11;   // 纯白占位（0..10 是 SkinTex，12/13 保留给背景/叠加层）
+static const int PG_TEX_BG = 12;
+static const int PG_TEX_OVERLAY = 13;
+static const int PG_TEX_COUNT = 14;
 static const int PG_MAX_VERTS = 32768;
 
 struct PGpuVert {
@@ -55,6 +56,7 @@ static ID3D11Texture2D* g_staging = nullptr;
 static int g_rtW = 0, g_rtH = 0;
 
 static ID3D11ShaderResourceView* g_srv[PG_TEX_COUNT] = {nullptr};
+static ID3D11Texture2D* g_overlayTex = nullptr;
 static int g_texW[PG_TEX_COUNT] = {0};
 static int g_texH[PG_TEX_COUNT] = {0};
 static int g_skinGenLoaded = -987654321;
@@ -408,6 +410,58 @@ void PreviewGpuSubSprite(int tex, float cx, float cy, float w, float h, float de
     AddQuadRaw(tex, xs, ys, us, vs, r, g, b, a);
 }
 
+void PreviewGpuQuad(int tex, const float xs[4], const float ys[4], float r, float g, float b, float a) {
+    int t = (tex < 0) ? PG_TEX_WHITE : tex;   // tex=-1：纯色四边形
+    if (!g_ok || t < 0 || t >= PG_TEX_COUNT || !g_srv[t] || a <= 0.002f) return;
+    float us[4] = { 0, 1, 1, 0 };
+    float vs[4] = { 1, 1, 0, 0 };
+    AddQuadRaw(t, xs, ys, us, vs, r, g, b, a);
+}
+
+void PreviewGpuOverlay(const unsigned char* premulBGRA, int w, int h) {
+    if (!g_ok || !g_dev || !g_ctx || !premulBGRA || w <= 0 || h <= 0) return;
+    if (!g_overlayTex || g_texW[PG_TEX_OVERLAY] != w || g_texH[PG_TEX_OVERLAY] != h) {
+        ReleaseSrv(PG_TEX_OVERLAY);
+        if (g_overlayTex) { g_overlayTex->Release(); g_overlayTex = nullptr; }
+        D3D11_TEXTURE2D_DESC td;
+        memset(&td, 0, sizeof(td));
+        td.Width = (UINT)w; td.Height = (UINT)h;
+        td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DYNAMIC;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(g_dev->CreateTexture2D(&td, nullptr, &g_overlayTex)) || !g_overlayTex) return;
+        D3D11_SHADER_RESOURCE_VIEW_DESC sv;
+        memset(&sv, 0, sizeof(sv));
+        sv.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        sv.Texture2D.MostDetailedMip = 0;
+        sv.Texture2D.MipLevels = 1;
+        ID3D11ShaderResourceView* srv = nullptr;
+        if (FAILED(g_dev->CreateShaderResourceView(g_overlayTex, &sv, &srv)) || !srv) {
+            g_overlayTex->Release(); g_overlayTex = nullptr; return;
+        }
+        g_srv[PG_TEX_OVERLAY] = srv;
+        g_texW[PG_TEX_OVERLAY] = w;
+        g_texH[PG_TEX_OVERLAY] = h;
+    }
+    D3D11_MAPPED_SUBRESOURCE mp;
+    memset(&mp, 0, sizeof(mp));
+    if (FAILED(g_ctx->Map(g_overlayTex, 0, D3D11_MAP_WRITE_DISCARD, 0, &mp)) || !mp.pData) return;
+    for (int y = 0; y < h; y++) {
+        memcpy((unsigned char*)mp.pData + (size_t)y * mp.RowPitch,
+               premulBGRA + (size_t)y * w * 4, (size_t)w * 4);
+    }
+    g_ctx->Unmap(g_overlayTex, 0);
+    float xs[4] = { 0.0f, (float)g_w, (float)g_w, 0.0f };
+    float ys[4] = { 0.0f, 0.0f, (float)g_h, (float)g_h };
+    float us[4] = { 0.0f, 1.0f, 1.0f, 0.0f };
+    float vs[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
+    AddQuadRaw(PG_TEX_OVERLAY, xs, ys, us, vs, 1.0f, 1.0f, 1.0f, 1.0f);
+}
+
 void PreviewGpuSprite(int tex, float cx, float cy, float w, float h, float deg, float alpha) {
     PreviewGpuSubSprite(tex, cx, cy, w, h, deg, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, alpha);
 }
@@ -591,6 +645,7 @@ bool PreviewGpuEnd(HDC dc, int dx, int dy, int w, int h) {
 
 void PreviewGpuShutdown() {
     for (int i = 0; i < PG_TEX_COUNT; i++) ReleaseSrv(i);
+    if (g_overlayTex) { g_overlayTex->Release(); g_overlayTex = nullptr; }
     if (g_rtv) { g_rtv->Release(); g_rtv = nullptr; }
     if (g_rt) { g_rt->Release(); g_rt = nullptr; }
     if (g_staging) { g_staging->Release(); g_staging = nullptr; }

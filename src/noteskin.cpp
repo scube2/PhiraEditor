@@ -124,8 +124,9 @@ bool LoadNoteSkinDir(const std::wstring& dir) {
     if (!g_gdipOn) return false;
 
     static const wchar_t* kFiles[SKIN_COUNT] = {L"click.png", L"drag.png", L"flick.png", L"hold.png",
-                                                 L"click_mh.png", L"drag_mh.png", L"flick_mh.png", L"hold_mh.png", L"hit_fx.png"};
-    Gdiplus::Bitmap* nb[SKIN_COUNT] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+                                                 L"click_mh.png", L"drag_mh.png", L"flick_mh.png", L"hold_mh.png", L"hit_fx.png",
+                                                 L"noise_on.png", L"noise_off.png"};
+    Gdiplus::Bitmap* nb[SKIN_COUNT] = {nullptr};
     for (int i = 0; i < 4; i++) {   // 四种必需贴图
         nb[i] = TryLoadPng(dir + L"\\" + kFiles[i]);
         if (!nb[i]) {
@@ -135,6 +136,8 @@ bool LoadNoteSkinDir(const std::wstring& dir) {
     }
     for (int i = 4; i < 8; i++) nb[i] = TryLoadPng(dir + L"\\" + kFiles[i]);   // 可选 *_mh 高亮贴图
     nb[SKIN_HITFX] = TryLoadPng(dir + L"\\" + kFiles[SKIN_HITFX]);              // 可选
+    nb[SKIN_NOISE_ON] = TryLoadPng(dir + L"\\" + kFiles[SKIN_NOISE_ON]);        // 可选噪域贴图
+    nb[SKIN_NOISE_OFF] = TryLoadPng(dir + L"\\" + kFiles[SKIN_NOISE_OFF]);
 
     FreeSkinTex();
     for (int i = 0; i < SKIN_COUNT; i++) g_tex[i] = nb[i];

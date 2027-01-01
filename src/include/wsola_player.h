@@ -21,9 +21,16 @@
 #include <cstring>
 #include <cstdint>
 #include <algorithm>
+#include "hitsound.h"
+
+struct PlayerHitEvent {
+    double srcSec;   // 音符命中时间（源音频秒）
+    int kind;        // HS_CLICK / HS_DRAG / HS_FLICK
+    float gain;      // 打击音音量倍率
+};
 
 struct Player {
-    static const int NBUF = 6;              // 6 块 × 150 ms ≈ 0.9 s 预读
+    static const int NBUF = 4;              // 4 块 × 80 ms ≈ 320 ms 预读（降低起播/打击音延迟，同时保留足够抗卡顿余量）
 
     HWAVEOUT hwo;
     WAVEHDR hdrs[NBUF];
@@ -52,10 +59,15 @@ struct Player {
     size_t pendingPos;
     bool genDone;
     int bufSamples;
+    std::vector<PlayerHitEvent> hitEvents;
+    size_t hitNext;
+    size_t hitMixFirst;
+    long long outFrameCursor;
+    bool hitMixEnabled;
 
     Player() : hwo(nullptr), ownPcm(false), pcm(nullptr), pcmCount(0), sr(0), ch(0), nSamp(0),
                active(false), paused(false), speed(1.0), srcStart(0.0), lastPos(0.0),
-               Hs(0), W(0), D(0), prevA(0.0), idealPos(0.0), havePrev(false), pendingPos(0), genDone(false), bufSamples(0) {
+               Hs(0), W(0), D(0), prevA(0.0), idealPos(0.0), havePrev(false), pendingPos(0), genDone(false), bufSamples(0), hitNext(0), hitMixFirst(0), outFrameCursor(0), hitMixEnabled(false) {
         memset(hdrs, 0, sizeof(hdrs));
         memset(queued, 0, sizeof(queued));
     }
@@ -109,7 +121,7 @@ struct Player {
             hwo = nullptr; return false;
         }
 
-        bufSamples = (int)(sr * 0.15);
+        bufSamples = (int)(sr * 0.08);
         if (bufSamples < 512) bufSamples = 512;
         for (int i = 0; i < NBUF; i++) {
             bufs[i].assign((size_t)bufSamples * ch, 0);
@@ -194,6 +206,14 @@ struct Player {
         havePrev = true;
     }
 
+    void SetHits(const std::vector<PlayerHitEvent>& ev) {
+        hitEvents = ev;
+        std::sort(hitEvents.begin(), hitEvents.end(), [](const PlayerHitEvent& a, const PlayerHitEvent& b) { return a.srcSec < b.srcSec; });
+        hitNext = 0;
+        hitMixEnabled = true;
+    }
+    void ClearHits() { hitEvents.clear(); hitNext = 0; }
+
     void FillBuffers() {
         if (!hwo) return;
         for (int round = 0; round < NBUF * 2; round++) {
@@ -216,6 +236,39 @@ struct Player {
             int take = have < need ? have : need;
             memcpy(bufs[i].data(), &pending[pendingPos], sizeof(int16_t) * take);
             pendingPos += take;
+            // 把落在这块输出缓冲内的打击音直接混入 PCM，波形随主 waveOut 一起写出，无逐音符 API 延迟
+            int producedFrames = take / ch;
+            if (hitMixEnabled && !hitEvents.empty() && producedFrames > 0) {
+                // 跨缓冲混音：落在上一块尾部、尾巴延续到本块的打击音也必须继续写入本块，
+                // 否则每个音效都会被块边界截断（只剩中间一段）。
+                long long bufStartOut = outFrameCursor;
+                long long bufEndOut = bufStartOut + producedFrames;
+                const long long maxTail = (long long)(sr * 0.20);
+                while (hitMixFirst < hitEvents.size()) {
+                    const PlayerHitEvent& ev = hitEvents[hitMixFirst];
+                    double of0 = (ev.srcSec - srcStart) / speed * (double)sr;
+                    long long st0 = (long long)floor(of0 + 0.5);
+                    if (st0 < -2) { hitMixFirst++; continue; }
+                    if (st0 + maxTail <= bufStartOut) { hitMixFirst++; continue; }
+                    break;
+                }
+                for (size_t hi = hitMixFirst; hi < hitEvents.size(); hi++) {
+                    const PlayerHitEvent& ev = hitEvents[hi];
+                    double of = (ev.srcSec - srcStart) / speed * (double)sr;
+                    long long st = (long long)floor(of + 0.5);
+                    if (st >= bufEndOut) break;
+                    if (st < bufStartOut - maxTail) continue;
+                    long long local = st - bufStartOut;
+                    HitSoundMixInto(bufs[i].data(), producedFrames, sr, ch, (int)local, ev.kind, ev.gain);
+                }
+                while (hitNext < hitEvents.size()) {
+                    const PlayerHitEvent& ev = hitEvents[hitNext];
+                    double of = (ev.srcSec - srcStart) / speed * (double)sr;
+                    if ((long long)floor(of + 0.5) >= bufEndOut) break;
+                    hitNext++;
+                }
+            }
+            outFrameCursor += producedFrames;
             if (pendingPos >= 65536) {
                 pending.erase(pending.begin(), pending.begin() + pendingPos);
                 pendingPos = 0;
@@ -241,11 +294,17 @@ struct Player {
         }
         active = false;
         paused = false;
+        hitNext = 0;
+        hitMixFirst = 0;
+        outFrameCursor = 0;
     }
 
     bool PlayFrom(double sec, double sp) {
         if (!hwo || !pcm || nSamp <= 0) return false;
         StopBuffer();
+        hitNext = 0;
+        hitMixFirst = 0;
+        outFrameCursor = 0;
         speed = sp < 0.01 ? 0.01 : (sp > 4.0 ? 4.0 : sp);
         double f = sec * sr;
         if (f < 0) f = 0;
@@ -256,10 +315,11 @@ struct Player {
         srcStart = f / sr;
         lastPos = srcStart;
 
-        // 起点先“预卷”一个窗，这样第一块输出的就是完整波形（没有开头的淡入）
-        if (f >= Hs) {
+        // 倍速 1 且从中间开始播放时，预卷“上一窗的后半段”到 acc[0..Hs)：
+        // 接着第一跳在 f 处补上这一窗的前半段，正好无损输出 x[f..f+Hs)；其它倍速从 f 处淡入起步。
+        if (f >= Hs && fabs(speed - 1.0) < 1e-9) {
             for (int c = 0; c < ch && c < 2; c++)
-                for (int n = 0; n < W; n++) acc[c][n] += win[n] * Src(c, (long long)f - Hs + n);
+                for (int n = 0; n < Hs; n++) acc[c][n] = win[Hs + n] * Src(c, (long long)f + n);
             prevA = f - Hs;
             havePrev = true;
         } else {

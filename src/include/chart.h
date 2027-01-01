@@ -14,7 +14,6 @@
 
 static const double kFrameSec = 0.001;        // 1 帧 = 1 ms（精准固定帧，分析帧与谱面时间轴统一）
 static const int    kFramesPerSec = 1000;
-static const double kBaseEndBeat = 9999.0;    // 新建判定线时垫底事件的结束拍（仅作哨兵，不计入谱面长度）
 
 // 事件轨道类型
 enum TrackKind { TR_ALPHA = 0, TR_MOVEX = 1, TR_MOVEY = 2, TR_ROTATE = 3, TR_SPEED = 4, TR_COUNT = 5 };
@@ -91,12 +90,47 @@ struct BpmEntry {
     BpmEntry(double b, double at) : bpm(b), beat(at) {}
 };
 
+// ---- 噪域（Phigros 4.0 blockAreaList；时间单位=音乐秒，不是拍）----
+struct BlockMoveEv {
+    double time;           // 音乐秒（与谱面时间轴 sec 一致）
+    double x, y;           // 目标中心（归一化，0~1 对应渲染范围）
+    int easeX, easeY;
+    BlockMoveEv() : time(0), x(0.5), y(0.5), easeX(0), easeY(0) {}
+};
+struct BlockScaleEv {
+    double time;
+    double ax, ay;         // 缩放中心（归一化）
+    double sx, sy;
+    int easeX, easeY;
+    BlockScaleEv() : time(0), ax(0.5), ay(0.5), sx(1), sy(1), easeX(0), easeY(0) {}
+};
+struct BlockRotEv {
+    double time;
+    double ax, ay;         // 旋转中心（归一化）
+    double rot;            // 角度
+    int ease;
+    BlockRotEv() : time(0), ax(0.5), ay(0.5), rot(0), ease(0) {}
+};
+struct BlockArea {
+    double x1, y1, x2, y2; // bottomLeftPercentage / topRightPercentage（可不保证顺序）
+    double appearTime, enableTime, disableTime, disappearTime;   // 音乐秒
+    bool isSubtract;       // 反转噪域
+    std::vector<BlockMoveEv> moveEvents;
+    std::vector<BlockScaleEv> scaleEvents;
+    std::vector<BlockRotEv> rotateEvents;
+    int uid;
+    BlockArea() : x1(0.35), y1(0.35), x2(0.65), y2(0.65), appearTime(0), enableTime(0),
+                  disableTime(1e9), disappearTime(1e9), isSubtract(false), uid(0) {}
+};
+
 struct Chart {
     std::wstring name, charter, composer, illustrator, level;
     double offset;         // ms（音频秒 = 拍秒 − offset/1000）
     int rpeVersion;
     std::vector<BpmEntry> bpms;
     std::vector<Line> lines;
+    std::vector<BlockArea> blocks;   // 噪域 blockAreaList（可选）
+    int curBlock;          // 编辑器当前噪域索引
     int curLine;           // 编辑器当前判定线
     int curLayer;          // 编辑器当前事件层
     int nextUid;
@@ -109,7 +143,7 @@ struct Chart {
     std::wstring bgPath;       // 游玩背景（info.yml: background / RPE META.background）本地路径；空 = 使用 default_picture.png
     std::wstring bgName;       // 游玩背景在谱面包内的文件名（默认 default_picture.png）
 
-    Chart() : offset(0), rpeVersion(150), curLine(0), curLayer(0), nextUid(1) {
+    Chart() : offset(0), rpeVersion(150), curBlock(0), curLine(0), curLayer(0), nextUid(1) {
         name = L"未命名谱面"; charter = L""; composer = L""; illustrator = L""; level = L"Lv.1";
         illustName = L"default_picture.png"; bgName = L"default_picture.png";
         bpms.push_back(BpmEntry(120.0, 0.0));

@@ -56,6 +56,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         case WM_SIZE: {
             LayoutAll();
+            if (g.aarWnd && IsWindow(g.aarWnd)) {
+                int w = g.W, h = g.H;
+                int statH = (g.rcStatus.top > 0 && g.rcStatus.top < h) ? (h - g.rcStatus.top) : 30;
+                int ah = h > statH ? h - statH : h;
+                MoveWindow(g.aarWnd, 0, 0, w, ah, TRUE);
+            }
             Refresh();
             return 0;
         }
@@ -185,6 +191,23 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             OnLoadDone();
             return 0;
         }
+        case WM_APP_KEYFRAME_DONE: {
+            OnKeyFrameJobDone();
+            return 0;
+        }
+        case WM_APP_AAR_KF_REQUEST: {
+            if (wParam == 1 && lParam) OnAarKeyFrameAnalyzeRequest((const KfAnalyzeRequest*)lParam);
+            else EnsureKeyFrames();   // 兼容旧请求：确保共享缓存可用
+            return 0;
+        }
+        case WM_APP_AAR_KF_DIRTY: {
+            if (g.doc.hasAudio) {
+                g.kfSharedDirty = true;
+                g.kfPErAudioDirty = false;   // 最近一次修改来自 AAr 侧
+            }
+            Refresh();
+            return 0;
+        }
         case WM_DROPFILES: {
             OnDropFiles((HDROP)wParam);
             return 0;
@@ -196,6 +219,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         case WM_DESTROY: {
             KillTimer(hwnd, 1);
+            CloseKeyFrameWindow();
             AppDestroy();
             PreviewGpuShutdown();
             ShutdownNoteSkin();
@@ -237,7 +261,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int nShow) {
     if (winH > workH - 2) winH = workH - 2;
     if (winW < 1004) winW = 1004;
     if (winH < 640) winH = 640;
-    DWORD style = WS_OVERLAPPEDWINDOW;
+    DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
     int winX = wa.left + (workW - winW) / 2;
     int winY = wa.top + (workH - winH) / 2;
     if (winX < wa.left) winX = wa.left;

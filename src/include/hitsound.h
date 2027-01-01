@@ -15,6 +15,10 @@ void HitSoundShutdown();
 bool HitSoundReady();
 const wchar_t* HitSoundSourceName(int kind);   // sourceName[kind] 实际来源：文件名 / 合成
 
+// 把打击音直接混入主播放器的输出缓冲（dst 为交错 16bit，frames 帧，sr/ch 任意）；
+// offsetFrames 是该打击音在缓冲内的起始帧。混音由主 waveOut 一次写出，无需逐音符调用播放 API。
+void HitSoundMixInto(int16_t* dst, int frames, int sr, int ch, int offsetFrames, int kind, float gain);
+
 struct HitVoice;
 class HitSoundPlayer {
 public:

@@ -847,11 +847,24 @@ void CompileChart(const Chart& c, Compiled& out) {
                 arr.reserve(ly.tr[t].size());
                 for (size_t j = 0; j < ly.tr[t].size(); j++) arr.push_back(MakeCEv(ly.tr[t][j], out.tempo, cl.factor));
                 std::stable_sort(arr.begin(), arr.end(), [](const CEv& a, const CEv& b) { return a.sSec < b.sSec; });
+                // 谱面模型里空轨就是没有任何事件；第 0 层空轨的默认值只在求值时提供
+                // （alpha=255、moveX/moveY/rotate=0；额外的空层贡献 0）。
+                if (arr.empty() && k == 0) {
+                    CEv d;
+                    d.sSec = d.eSec = 0.0;
+                    d.s = d.e = (t == TR_ALPHA) ? 255.0 : 0.0;
+                    arr.push_back(d);
+                }
                 cl.tr[t][k].ev.swap(arr);
             }
             std::vector<CEv> sp;
             for (size_t j = 0; j < ly.tr[TR_SPEED].size(); j++) sp.push_back(MakeCEv(ly.tr[TR_SPEED][j], out.tempo, cl.factor));
             std::stable_sort(sp.begin(), sp.end(), [](const CEv& a, const CEv& b) { return a.sSec < b.sSec; });
+            if (sp.empty() && k == 0) {
+                CEv d;   // 第 0 层空流速轨：默认流速 10（与 RPE Next 新建线一致）
+                d.sSec = d.eSec = 0.0; d.s = d.e = 10.0;
+                sp.push_back(d);
+            }
             CSpeed cs;
             BuildSpeed(cs, sp);
             cl.spd.push_back(cs);
@@ -1011,4 +1024,198 @@ NoteGeo EvalNoteAt(const Compiled& cc, const Chart& c, int lineIdx, int noteIdx,
     g.alpha = n.alpha;
     g.visible = true;
     return g;
+}
+// ---- 噪域（Phigros blockAreaList）缓动与求值 ----
+// 官方 easeType（GetEase 反汇编）：0 线性；1..3 Quad In/Out/InOut；4..6 Cubic；7..9 Quart；
+// 10..12 Quint；13 恒 0；14 恒 1；>=15 线性。旧版把 1..3 当 Sine 是错位映射。
+static double BlockEase(double x, int type) {
+    if (x <= 0) return 0.0;
+    if (x >= 1) return 1.0;
+    int e = type;
+    if (e >= 1 && e <= 12) {
+        int n = (e - 1) / 3 + 2;
+        int phase = (e - 1) % 3;
+        if (phase == 0) return pow(x, (double)n);
+        if (phase == 1) return 1.0 - pow(1.0 - x, (double)n);
+        return x < 0.5 ? 0.5 * pow(2.0 * x, (double)n)
+                       : 1.0 - 0.5 * pow(2.0 - 2.0 * x, (double)n);
+    }
+    if (e == 13) return 0.0;
+    if (e == 14) return 1.0;
+    return x;
+}
+
+static double BlockSafeDiv(double num, double den) {
+    return fabs(den) > 1e-12 ? num / den : 1.0;
+}
+
+BlockEvalState EvalBlockArea(const BlockArea& a, double sec, double aspect) {
+    BlockEvalState st;
+    if (!(sec == sec) || sec < a.appearTime || sec >= a.disappearTime) return st;
+    // ---- 阶段状态机（PreviewBlockControl.UpdateBlockActivation）----
+    // enable >= disable：从未真正生效的预告块，整个 [appear, disappear) 都是 appear(预告层)
+    int stage = 0;   // 1 appear / 2 ready / 3 enable / 4 disable
+    if (a.enableTime >= a.disableTime) {
+        stage = 1;
+    } else if (sec < a.enableTime) {
+        stage = 1;
+    } else if (sec < a.disableTime) {
+        stage = 3;
+    } else if (a.disappearTime > a.disableTime && sec < a.disappearTime) {
+        stage = 4;
+    } else {
+        return st;
+    }
+    if (stage == 1) {
+        double dt = a.enableTime - sec;
+        if (dt >= 0.0 && dt <= 0.5 + 1e-9) stage = 2;   // 激活前 0.5s 白扫光预备层
+    }
+    if (aspect <= 0.0) aspect = 16.0 / 9.0;
+
+    double left = a.x1 < a.x2 ? a.x1 : a.x2;
+    double right = a.x1 < a.x2 ? a.x2 : a.x1;
+    double bottom = a.y1 < a.y2 ? a.y1 : a.y2;
+    double top = a.y1 < a.y2 ? a.y2 : a.y1;
+    double w = right - left, h = top - bottom;
+    if (w <= 1e-12 || h <= 1e-12) return st;
+    double bx = (left + right) * 0.5, by = (bottom + top) * 0.5;
+
+    // ---- 移动：endPosition 就是目标中心（屏幕百分比，y 向上）----
+    // 早于首个事件时不动；插值缓动取“当前事件”的 easeTypeX/Y
+    bool hasMove = false;
+    double mx = bx, my = by;
+    if (!a.moveEvents.empty()) {
+        int idx = -1;
+        for (size_t i = 0; i < a.moveEvents.size(); i++) {
+            if (a.moveEvents[i].time <= sec) idx = (int)i; else break;
+        }
+        if (idx >= 0) {
+            hasMove = true;
+            const BlockMoveEv& cur = a.moveEvents[(size_t)idx];
+            if (idx + 1 < (int)a.moveEvents.size()) {
+                const BlockMoveEv& nxt = a.moveEvents[(size_t)idx + 1];
+                double p = nxt.time > cur.time ? (sec - cur.time) / (nxt.time - cur.time) : 0.0;
+                double kx = BlockEase(p, cur.easeX);
+                double ky = BlockEase(p, cur.easeY);
+                mx = cur.x + (nxt.x - cur.x) * kx;
+                my = cur.y + (nxt.y - cur.y) * ky;
+            } else {
+                mx = cur.x; my = cur.y;
+            }
+        }
+    }
+
+    // ---- 缩放（UpdateScale）：只有插值段的锚点会推动中心；末事件只改尺寸不动中心 ----
+    struct ScaleNudge { double ax, ay, rx, ry; };
+    std::vector<ScaleNudge> sn;
+    double sx = 1.0, sy = 1.0;
+    if (!a.scaleEvents.empty() && sec >= a.scaleEvents[0].time - 1e-9) {
+        int idx = -1;
+        for (size_t i = 0; i < a.scaleEvents.size(); i++) {
+            if (a.scaleEvents[i].time <= sec) idx = (int)i; else break;
+        }
+        if (idx >= 0) {
+            const BlockScaleEv& cur = a.scaleEvents[(size_t)idx];
+            if (idx >= (int)a.scaleEvents.size() - 1) {
+                for (int j = 0; j < idx; j++) {
+                    const BlockScaleEv& e0 = a.scaleEvents[(size_t)j];
+                    const BlockScaleEv& e1 = a.scaleEvents[(size_t)j + 1];
+                    ScaleNudge n; n.ax = e0.ax; n.ay = e0.ay;
+                    n.rx = BlockSafeDiv(e1.sx, e0.sx); n.ry = BlockSafeDiv(e1.sy, e0.sy);
+                    sn.push_back(n);
+                }
+                sx = fabs(cur.sx); sy = fabs(cur.sy);
+            } else {
+                const BlockScaleEv& nxt = a.scaleEvents[(size_t)idx + 1];
+                double p = nxt.time > cur.time ? (sec - cur.time) / (nxt.time - cur.time) : 0.0;
+                double kx = BlockEase(p, cur.easeX), ky = BlockEase(p, cur.easeY);
+                double ix = cur.sx + (nxt.sx - cur.sx) * kx;
+                double iy = cur.sy + (nxt.sy - cur.sy) * ky;
+                double rx = BlockSafeDiv(ix, cur.sx), ry = BlockSafeDiv(iy, cur.sy);
+                ScaleNudge n; n.ax = cur.ax; n.ay = cur.ay; n.rx = rx; n.ry = ry;
+                sn.push_back(n);
+                for (int j = 0; j < idx; j++) {
+                    const BlockScaleEv& e0 = a.scaleEvents[(size_t)j];
+                    const BlockScaleEv& e1 = a.scaleEvents[(size_t)j + 1];
+                    ScaleNudge q; q.ax = e0.ax; q.ay = e0.ay;
+                    q.rx = BlockSafeDiv(e1.sx, e0.sx); q.ry = BlockSafeDiv(e1.sy, e0.sy);
+                    sn.push_back(q);
+                }
+                sx = fabs(ix); sy = fabs(iy);
+            }
+        }
+    }
+
+    // ---- 旋转（UpdateRotation）：静态末事件只给绝对角，前面各段绕锚点的中心位移要保留 ----
+    struct RotNudge { double ax, ay, ddeg; };
+    std::vector<RotNudge> rn;
+    double rot = 0.0;
+    if (!a.rotateEvents.empty()) {
+        int idx = -1;
+        for (size_t i = 0; i < a.rotateEvents.size(); i++) {
+            if (a.rotateEvents[i].time <= sec) idx = (int)i; else break;
+        }
+        if (idx >= 0) {
+            if (idx >= (int)a.rotateEvents.size() - 1) {
+                for (int j = 0; j < idx; j++) {
+                    RotNudge n; n.ax = a.rotateEvents[(size_t)j].ax; n.ay = a.rotateEvents[(size_t)j].ay;
+                    n.ddeg = a.rotateEvents[(size_t)j + 1].rot - a.rotateEvents[(size_t)j].rot;
+                    rn.push_back(n);
+                }
+                rot = a.rotateEvents[(size_t)idx].rot;
+            } else {
+                const BlockRotEv& cur = a.rotateEvents[(size_t)idx];
+                const BlockRotEv& nxt = a.rotateEvents[(size_t)idx + 1];
+                double p = nxt.time > cur.time ? (sec - cur.time) / (nxt.time - cur.time) : 0.0;
+                double angle = cur.rot + (nxt.rot - cur.rot) * BlockEase(p, cur.ease);
+                for (int j = 0; j < idx; j++) {
+                    RotNudge n; n.ax = a.rotateEvents[(size_t)j].ax; n.ay = a.rotateEvents[(size_t)j].ay;
+                    n.ddeg = a.rotateEvents[(size_t)j + 1].rot - a.rotateEvents[(size_t)j].rot;
+                    rn.push_back(n);
+                }
+                RotNudge n2; n2.ax = cur.ax; n2.ay = cur.ay; n2.ddeg = angle - cur.rot;
+                rn.push_back(n2);
+                rot = angle;
+            }
+        }
+    }
+
+    // ---- 累积中心位移（缩放/旋转的锚点都用屏幕归一化坐标）----
+    double cx = bx, cy = by;
+    for (size_t i = 0; i < sn.size(); i++) {
+        cx = sn[i].ax + (cx - sn[i].ax) * sn[i].rx;
+        cy = sn[i].ay + (cy - sn[i].ay) * sn[i].ry;
+    }
+    for (size_t i = 0; i < rn.size(); i++) {
+        if (fabs(rn[i].ddeg) < 1e-14) continue;
+        // 在像素空间（宽=aspect，高=1）绕锚点旋转，再换回归一化坐标
+        double rad = rn[i].ddeg * 3.14159265358979323846 / 180.0;
+        double c = cos(rad), sn_ = sin(rad);
+        double dx = (cx - rn[i].ax) * aspect;
+        double dy = (cy - rn[i].ay);
+        cx = rn[i].ax + (dx * c - dy * sn_) / aspect;
+        cy = rn[i].ay + (dx * sn_ + dy * c);
+    }
+
+    // ---- 四角：中心 + R(rot)·(±size/2)，再整体平移到 move 目标中心 ----
+    double rad = rot * 3.14159265358979323846 / 180.0;
+    double cs = cos(rad), snr = sin(rad);
+    double halfW = w * sx * 0.5, halfH = h * sy * 0.5;
+    const int ox[4] = { -1, 1, 1, -1 };
+    const int oy[4] = { -1, -1, 1, 1 };
+    double shiftx = hasMove ? (mx - bx) : 0.0;
+    double shifty = hasMove ? (my - by) : 0.0;
+    for (int i = 0; i < 4; i++) {
+        double dx = ox[i] * halfW * aspect;
+        double dy = oy[i] * halfH;
+        double rx = dx * cs - dy * snr;
+        double ry = dx * snr + dy * cs;
+        st.x[i] = cx + rx / aspect + shiftx;
+        st.y[i] = cy + ry + shifty;
+    }
+    st.visible = true;
+    st.state = stage;
+    st.active = (stage == 3);
+    st.alpha = 1.0f;
+    return st;
 }

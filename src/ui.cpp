@@ -11,6 +11,7 @@
 #include "app.h"
 #include "ui.h"
 #include "preview_gpu.h"
+#include "blockrender.h"
 #include <unordered_map>
 
 // ---------------------------------------------------------------- 颜色与字体（对齐 mp3_analyzer 配色）
@@ -98,19 +99,142 @@ static void DrawT(HDC dc, const RECT& r, const std::wstring& s, COLORREF col, UI
     DrawTextW(dc, s.c_str(), (int)s.size(), &rr, fmt);
     SelectObject(dc, old);
 }
-// 裁剪到矩形内绘制，超长自动从尾部省略号
+// ---- 单行文字超宽时的横向拖动条 ----
+// 所有 DrawTextClip 的文本若超出所在矩形，会自动在底部画一条细横条；
+// 拖动横条即可左右查看被遮住的完整文字（不改变原来的单行布局）。
+struct TextScrollItem {
+    u64 key;
+    RECT bar;          // 底条实际绘制区域
+    RECT hit;          // 放宽后的命中区域
+    int thumbL, thumbW, trackL, trackW;
+    double maxScroll;
+};
+static std::vector<TextScrollItem> g_tsItems;
+static std::vector<std::pair<u64,double> > g_tsOffsets;
+static bool g_tsDrag = false;
+static u64 g_tsDragKey = 0;
+static int g_tsGrab = 0;
+static int g_tsTrackL = 0, g_tsTrackW = 0, g_tsThumbW = 0;
+static double g_tsMaxScroll = 0;
+
+static u64 TextScrollKey(const RECT& r, const std::wstring& s) {
+    u64 h = 1469598103934665603ULL;
+    int v[4] = { r.left, r.top, r.right, r.bottom };
+    for (int i = 0; i < 4; i++) {
+        u64 x = (u64)(unsigned int)v[i];
+        for (int k = 0; k < 4; k++) { h ^= (x & 0xFF); h *= 1099511628211ULL; x >>= 8; }
+    }
+    for (size_t i = 0; i < s.size(); i++) {
+        h ^= (u64)(unsigned short)s[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+static double* TextScrollOffsetPtr(u64 key) {
+    for (size_t i = 0; i < g_tsOffsets.size(); i++)
+        if (g_tsOffsets[i].first == key) return &g_tsOffsets[i].second;
+    if (g_tsOffsets.size() > 2048) g_tsOffsets.clear();
+    g_tsOffsets.push_back(std::make_pair(key, 0.0));
+    return &g_tsOffsets.back().second;
+}
+static void RegisterTextScroll(const TextScrollItem& it) {
+    for (size_t i = 0; i < g_tsItems.size(); i++) {
+        if (g_tsItems[i].key == it.key) { g_tsItems[i] = it; return; }
+    }
+    g_tsItems.push_back(it);
+}
+static void ClearTextScrollItems() { g_tsItems.clear(); }
+
+// 裁剪到矩形内绘制；超宽时左对齐并可拖动底部横条查看被遮住的部分
 static void DrawTextClip(HDC dc, const RECT& r, const std::wstring& s, COLORREF col, UINT fmt, HFONT f) {
     if (s.empty() || r.right <= r.left || r.bottom <= r.top) return;
-    int saved = SaveDC(dc);
-    IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
     HFONT old = (HFONT)SelectObject(dc, f ? f : g_fUi);
+    int w = r.right - r.left;
+    SIZE sz; sz.cx = 0; sz.cy = 0;
+    GetTextExtentPoint32W(dc, s.c_str(), (int)s.size(), &sz);
+    if (!(fmt & DT_SINGLELINE) || sz.cx <= w) {
+        SetTextColor(dc, col);
+        SetBkMode(dc, TRANSPARENT);
+        int saved = SaveDC(dc);
+        IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
+        RECT rr = r;
+        DrawTextW(dc, s.c_str(), (int)s.size(), &rr, fmt);
+        RestoreDC(dc, saved);
+        SelectObject(dc, old);
+        return;
+    }
+    // 超宽：记录横条，按当前偏移绘制（保留原矩形高度，底条叠在底部 3px）
+    u64 key = TextScrollKey(r, s);
+    double* offp = TextScrollOffsetPtr(key);
+    double maxS = (double)(sz.cx - w + 6);
+    if (*offp < 0) *offp = 0;
+    if (*offp > maxS) *offp = maxS;
+    double off = *offp;
     SetTextColor(dc, col);
     SetBkMode(dc, TRANSPARENT);
-    RECT rr = r;
-    DrawTextW(dc, s.c_str(), (int)s.size(), &rr, fmt);
-    SelectObject(dc, old);
+    int saved = SaveDC(dc);
+    IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
+    UINT dfmt = DT_SINGLELINE | DT_NOPREFIX | ((fmt & DT_VCENTER) ? DT_VCENTER : DT_TOP);
+    RECT tr = { r.left - (int)floor(off + 0.5), r.top, r.left - (int)floor(off + 0.5) + sz.cx + 8, r.bottom };
+    DrawTextW(dc, s.c_str(), (int)s.size(), &tr, dfmt);
     RestoreDC(dc, saved);
+
+    RECT bar = { r.left + 2, r.bottom - 4, r.right - 2, r.bottom - 1 };
+    if (bar.right - bar.left >= 10) {
+        FillC(dc, bar, RGB(20, 29, 41));
+        int trackW = bar.right - bar.left;
+        int thumbW = (int)floor((double)trackW * (double)w / (double)sz.cx + 0.5);
+        if (thumbW < 14) thumbW = 14;
+        if (thumbW > trackW) thumbW = trackW;
+        double travel = (double)(trackW - thumbW);
+        int thumbL = bar.left + (maxS > 0 ? (int)floor(travel * off / maxS + 0.5) : 0);
+        RECT thumb = { thumbL, bar.top, thumbL + thumbW, bar.bottom };
+        FillC(dc, thumb, (g_tsDrag && g_tsDragKey == key) ? C_ACCENT2 : RGB(92, 134, 190));
+        TextScrollItem it;
+        it.key = key;
+        it.bar = bar;
+        it.hit = RECT{ bar.left - 2, bar.top - 4, bar.right + 2, bar.bottom + 4 };
+        it.thumbL = thumbL; it.thumbW = thumbW;
+        it.trackL = bar.left; it.trackW = trackW; it.maxScroll = maxS;
+        RegisterTextScroll(it);
+    }
+    SelectObject(dc, old);
 }
+
+bool TextScrollDragging() { return g_tsDrag; }
+bool TextScrollMouseDown(POINT pt) {
+    for (int i = (int)g_tsItems.size() - 1; i >= 0; i--) {
+        const TextScrollItem& it = g_tsItems[(size_t)i];
+        if (pt.x < it.hit.left || pt.x >= it.hit.right || pt.y < it.hit.top || pt.y >= it.hit.bottom) continue;
+        g_tsDrag = true;
+        g_tsDragKey = it.key;
+        g_tsTrackL = it.trackL; g_tsTrackW = it.trackW; g_tsThumbW = it.thumbW;
+        g_tsMaxScroll = it.maxScroll;
+        if (pt.x >= it.thumbL && pt.x <= it.thumbL + it.thumbW) {
+            g_tsGrab = pt.x - it.thumbL;
+        } else {
+            g_tsGrab = it.thumbW / 2;
+        }
+        SetCapture(g.hwnd);
+        TextScrollMouseMove(pt);
+        return true;
+    }
+    return false;
+}
+void TextScrollMouseMove(POINT pt) {
+    if (!g_tsDrag) return;
+    int travel = g_tsTrackW - g_tsThumbW;
+    double sc = 0;
+    if (travel > 0) {
+        int rel = pt.x - g_tsGrab - g_tsTrackL;
+        if (rel < 0) rel = 0;
+        if (rel > travel) rel = travel;
+        sc = g_tsMaxScroll * (double)rel / (double)travel;
+    }
+    double* offp = TextScrollOffsetPtr(g_tsDragKey);
+    if (fabs(*offp - sc) > 1e-9) { *offp = sc; Refresh(); }
+}
+void TextScrollMouseUp() { g_tsDrag = false; }
 // 在矩形内自动换行绘制文字（按像素宽度贪心折行，支持 '\n'），返回绘制结束后的 y 坐标。
 // 用于 modal 提示 / 点描述窗口信息等，避免长文字被单行裁掉或压到按钮上。
 static int DrawWrapText(HDC dc, const RECT& r, const std::wstring& s, COLORREF col, HFONT f, int lineH) {
@@ -244,12 +368,22 @@ static void CollectBtns() {
     AddB(g.btns, B_LOUD, x, y, 76, h, L"音频响度", L"改变帧或全曲的音频响度"); x += 80;
     AddB(g.btns, B_HITVOL, x, y, 76, h, L"打击音量", L"调整预览时按键打击音效的音量"); x += 80;
     AddB(g.btns, B_HELP, x, y, 52, h, L"帮助", L"查看快捷键与使用说明"); x += 56;
+    {
+        std::wstring analyzeLabel = g.kfBusy ? L"分析关键帧…" :
+                                    (KeyFramesNeedAnalysis() ? L"分析关键帧*" : L"分析关键帧");
+        AddB(g.btns, B_ANALYZEKEYS, x, y, 96, h, analyzeLabel.c_str(),
+             L"只重新分析频谱相对上次分析有变化的帧（有修改时按钮显示 *）");
+        x += 100;
+    }
+    AddB(g.btns, B_KEYS, x, y, 86, h, L"关键帧列表", L"打开关键帧（采音帧）列表：显示 PEr 与 AAr 共用的关键帧结果"); x += 90;
     AddB(g.btns, B_FIT, x, y, 86, h, WFormat(L"拟合 %.2g%%", g.fitTolPct).c_str(),
-         L"导出 chart.json 时把表达式/点描述曲线拆成标准事件的拟合误差上限（点击调整精度）");
+         L"导出 chart.json 时把表达式/点描述曲线拆成标准事件的拟合误差上限（点击调整精度）"); x += 90;
+    AddB(g.btns, B_SHOWKEYS, x, y, 116, h, g.showKeyFrames ? L"☑ 显示关键帧" : L"☐ 显示关键帧",
+         L"在时间轴上用线框住关键帧（采音帧）位置；开启时统一分析音频", g.showKeyFrames);
 
     // ---- 顶栏第 2 行：播放/帧/读数 ----
     x = 8; y = 39; h = 26;
-    AddB(g.btns, B_PLAY, x, y, 118, h, g.playing ? L"■ 暂停 (空格)" : L"▶ 播放 (空格)", L"播放或暂停音频(空格)"); x += 122;
+    AddB(g.btns, B_PLAY, x, y, 118, h, g.playing ? L"■ 暂停 (空格)" : L"▶ 播放 (空格)", L"播放或暂停预览(空格；未导入音频时静音预览)"); x += 122;
     AddB(g.btns, B_SPDN, x, y, 28, h, L"−", L"降低播放倍速0.05"); x += 31;
     x += 54;   // 倍速读数区间（由 PaintAll 绘制）
     AddB(g.btns, B_SPDP, x, y, 28, h, L"＋", L"提高播放倍速0.05"); x += 32;
@@ -272,6 +406,7 @@ static void CollectBtns() {
         int w2 = (lw - 4) / 2;
         AddB(g.btns, B_LINE_PROP, lx, ly + 30, w2, 26, L"属性 (T)", L"编辑判定线属性 (T)");
         AddB(g.btns, B_LINE_COPYNOTES, lx + w2 + 4, ly + 30, w2, 26, L"音符→新线", L"把当前线音符复制到新线");
+        AddB(g.btns, B_NOISE, lx, ly + 60, lw, 26, L"噪域事件…", L"打开噪域事件模块：列表选择/新建/复制/删除噪域，编辑基础属性与移动/缩放/旋转事件");
     }
 
     // ---- 右栏按钮 ----
@@ -293,11 +428,12 @@ static void CollectBtns() {
             AddB(g.btns, (k == 0 ? B_N_EDIT : (k == 1 ? B_N_COPY : (k == 2 ? B_N_CUT : (k == 3 ? B_N_PASTE : (k == 4 ? B_N_DUP : B_N_DEL))))),
                  rx + (aw + 4) * col, row == 0 ? RL.yAct : RL.yAct2, aw, 25, al[k], at[k]);
         }
-        // 选中事件 3 个按钮（在弹窗内编辑起止帧/数值/缓动）
-        int ew = (rw - 8) / 3;
-        AddB(g.btns, B_E_EDIT, rx, RL.yEvC, ew, 25, L"编辑属性", L"打开编辑选中事件属性弹窗(Enter)");
-        AddB(g.btns, B_E_DUP,  rx + (ew + 4), RL.yEvC, ew, 25, L"克隆", L"克隆选中事件到当前帧");
-        AddB(g.btns, B_E_DEL,  rx + (ew + 4) * 2, RL.yEvC, ew, 25, L"删除", L"删除选中的事件");
+        // 判定线事件 4 个按钮并排（在弹窗内编辑起止帧/数值/缓动）
+        int ew = (rw - 12) / 4;
+        AddB(g.btns, B_E_ADD,  rx, RL.yEvC, ew, 25, L"添加", L"在当前帧添加判定线事件(N)");
+        AddB(g.btns, B_E_EDIT, rx + (ew + 4), RL.yEvC, ew, 25, L"编辑属性", L"打开编辑选中事件属性弹窗(Enter)");
+        AddB(g.btns, B_E_DUP,  rx + (ew + 4) * 2, RL.yEvC, ew, 25, L"克隆", L"克隆选中事件到当前帧");
+        AddB(g.btns, B_E_DEL,  rx + (ew + 4) * 3, RL.yEvC, ew, 25, L"删除", L"删除选中的事件");
 
         // 判定线 / 事件层
         int nw2 = (rw - 4) / 2;
@@ -342,16 +478,25 @@ void LayoutAll() {
     int W = g.W, H = g.H;
     g.rcTop = RECT{ 0, 0, W, 36 };
     g.rcTop2 = RECT{ 0, 36, W, 70 };
-    g.rcStatus = RECT{ 0, H - 24, W, H };
+    int statH = 30;
+    g.rcStatus = RECT{ 0, H - statH, W, H };
+    {
+        // 页面滑钮独占状态栏中央，不再覆盖任何文字
+        int tw = 252, th = 22;
+        int tx = W / 2 - tw / 2 + 56 + 72, ty = H - statH + 4;   // 用户要求再右移约 5 个汉字宽度（72px）；右侧文字自动让位
+        g.rcPageToggle = RECT{ tx, ty, tx + tw, ty + th };
+        g.rcPagePEr = RECT{ tx, ty, tx + tw / 2, ty + th };
+        g.rcPageAAr = RECT{ tx + tw / 2, ty, tx + tw, ty + th };
+    }
     int leftW = (W < 1200) ? 156 : 176;
     int rightW = (W < 1200) ? 300 : 330;
-    g.rcLeft = RECT{ 0, 70, leftW, H - 24 };
-    g.rcRight = RECT{ W - rightW, 70, W, H - 24 };
+    g.rcLeft = RECT{ 0, 70, leftW, H - statH };
+    g.rcRight = RECT{ W - rightW, 70, W, H - statH };
 
-    int midL = leftW, midR = W - rightW, midT = 70, midB = H - 24;
+    int midL = leftW, midR = W - rightW, midT = 70, midB = H - statH;
     int midW = midR - midL, midH = midB - midT;
     if (midW < 320) midW = 320;
-    int timelineNeed = 28 + 20 + 34 + 5 * 22 + 19;   // 标题 + 拍尺 + 音符行 + 5 事件行 + 滚动条（不再有波形行）
+    int timelineNeed = 36 + 20 + 34 + 10 + 5 * 22 + 19;   // 标题（含文字横拖条）+ 拍尺 + 音符行 + 关键帧条 + 5 事件行 + 滚动条（不再有波形行）
     int previewH = midH - timelineNeed - 4;
     int maxPH = (int)(midW * 9.0 / 16.0) + 8;
     if (previewH > maxPH) previewH = maxPH;
@@ -360,14 +505,16 @@ void LayoutAll() {
     g.rcTimeline = RECT{ midL, midT + previewH, midR, midB };
 
     int tlL = g.rcTimeline.left, tlT = g.rcTimeline.top, tlR = g.rcTimeline.right, tlB = g.rcTimeline.bottom;
-    g.rcTlHead = RECT{ tlL, tlT + 3, tlR, tlT + 25 };
+    g.rcTlHead = RECT{ tlL, tlT + 3, tlR, tlT + 33 };
     g.rcTlPlot.left = tlL + 124; g.rcTlPlot.top = g.rcTlHead.bottom + 2;
     g.rcTlPlot.right = tlR - 8;
     g.rcTlPlot.bottom = tlB - 18;
     g.rcTlRuler = RECT{ g.rcTlPlot.left, g.rcTlPlot.top, g.rcTlPlot.right, g.rcTlPlot.top + 20 };
     // 不呈现音频：没有波形/起音行，拍尺下面直接是音符行
     g.rcTlNotes = RECT{ g.rcTlPlot.left, g.rcTlRuler.bottom + 3, g.rcTlPlot.right, g.rcTlRuler.bottom + 3 + 32 };
-    int rowsTop = g.rcTlNotes.bottom + 4;
+    // 独立的关键帧条：1px 细竖线只画在这一条带里，不压住音符行和事件轨道
+    g.rcTlKeys = RECT{ g.rcTlPlot.left, g.rcTlNotes.bottom + 2, g.rcTlPlot.right, g.rcTlNotes.bottom + 2 + 8 };
+    int rowsTop = g.rcTlKeys.bottom + 3;
     int avail = g.rcTlPlot.bottom - rowsTop;
     int rowH = avail / TR_COUNT - 2;
     if (rowH > 30) rowH = 30;
@@ -381,8 +528,8 @@ void LayoutAll() {
     }
     g.rcTlHScroll = RECT{ g.rcTlPlot.left, tlB - 15, g.rcTlPlot.right, tlB - 2 };
 
-    g.rcLineList = RECT{ 8, g.rcLeft.top + 26, leftW - 8, g.rcLeft.bottom - 76 };
-    g.rcLeftBtns = RECT{ 8, g.rcLeft.bottom - 70, leftW - 8, g.rcLeft.bottom - 6 };
+    g.rcLineList = RECT{ 8, g.rcLeft.top + 26, leftW - 8, g.rcLeft.bottom - 104 };
+    g.rcLeftBtns = RECT{ 8, g.rcLeft.bottom - 98, leftW - 8, g.rcLeft.bottom - 6 };
 
     // 预览缩放比例
     RECT in = PreviewInnerRect();
@@ -429,7 +576,7 @@ static const wchar_t* kHelpLines[] = {
     L"【帮助窗口】正文会按窗口宽度自动折行；内容比窗口高时右侧出现纵向滚动条：拖滑块、点轨道空白翻页、滚轮上下滚，或键盘 ↑ ↓（一次 2 行）、PgUp / PgDn、Home / End。按 Esc / Enter / F1、点“关闭”按钮或点窗口外区域退出帮助。",
     L"",
     L"【快捷键（与音频分析器 audio_analyzer 保持一致）】",
-    L"空格：播放 / 暂停音频（从光标帧起播；播到音频结尾自动停）",
+    L"空格：播放 / 暂停预览（从光标帧起播；有音频时播到音频结尾自动停，未导入音频时播到最后一个事件或音符（取最大帧）为止）",
     L"← / →：光标 −1 / +1 帧（1 帧 = 1 ms；Shift：±10 帧）      ↑ / ↓：光标 ±5 秒（Shift：±1 秒）",
     L"Home / End：光标到首帧 / 末帧      PgUp / PgDn：时间轴翻页",
     L"F：时间轴适应整首    A：播放跟随 开/关    + / −：缩放 1.25× / 0.8×    滚轮：平移    Ctrl+滚轮：缩放",
@@ -452,11 +599,11 @@ static const wchar_t* kHelpLines[] = {
     L"底部横向滚动条可拖动滑块或点轨道跳转。",
     L"",
     L"【时间单位与谱面范围：1 帧 = 1 ms 固定帧】",
-    L"1 帧 = 1 ms（不可调）。谱面时间轴 = 所选音频 [0, 时长]：第 0 帧即音频 0 s，末帧即音频结尾（同起同止）。",
+    L"1 帧 = 1 ms（不可调）。有音频时谱面时间轴 = 所选音频 [0, 时长]：第 0 帧即音频 0 s，末帧即音频结尾（同起同止）；未导入音频时也能直接播放静音预览，范围到最后一个事件或音符（取最大帧）结束为止。",
     L"添加音符一律按“指定帧数”：顶栏帧号/←→/滚动条定位后，按 Q W E R、点右栏按钮、或时间轴/预览区 Ctrl+左键都会打开“添加音符（指定帧数）”弹窗，填好再确定。",
     L"标题栏的 * 表示“当前谱面内容与上次打开/保存时不同”：用内容指纹判断，把某个值改了又改回原样（或撤销回刚打开的状态）时 * 会自动消失。",
-    L"谱面编辑器不分析音频、不显示波形：导入音频只用于预览播放，并在音符到判定线时播放打击音效。",
-    L"改变响度（Ctrl+L 或顶栏“音频响度”）：给 1 ms 帧号范围内的 PCM 乘一个增益（dB：+ 更响、− 更轻，范围 −60~+24，超出 16 位会削波）；可只改某帧、某段（起止帧都含）或点“填入全曲”改整首。支持 Ctrl+Z 撤销 / Ctrl+Y 重做并标明操作；改过响度后导出 PEZ 会内嵌重新编码的 WAV（info.yml 的 music 自动指向它），存为 JSON 时会在同目录写 <JSON名>_edited.wav 并把谱面的 music 指向该文件。",
+    L"谱面编辑器不分析音频、不显示波形：导入音频用于预览播放并在音符到判定线时播放打击音效；没有音频也能静音预览（播到最后一个事件或音符（取最大帧）为止）。",
+    L"改变响度（Ctrl+L 或顶栏“音频响度”）：给 1 ms 帧号范围内的 PCM 乘一个增益（dB：+ 更响、− 更轻，不设上下限；超出 16 位 PCM 的样本会饱和截断）；可只改某帧、某段（起止帧都含）或点“填入全曲”改整首。支持 Ctrl+Z 撤销 / Ctrl+Y 重做并标明操作；改过响度后导出 PEZ 会内嵌重新编码的 WAV（info.yml 的 music 自动指向它），存为 JSON 时会在同目录写 <JSON名>_edited.wav 并把谱面的 music 指向该文件。",
     L"曲线导出拟合精度（顶栏“拟合 0.5%”按钮）：决定导出 chart.json / PEZ 时把表达式 / 点描述曲线烘焙成多少段标准线性事件；误差上限越小越精确、分段越多（默认 0.5%，范围 0.01~10%，单事件最多 512 段）。",
     L"打击音量（顶栏“打击音量”按钮）：打开弹窗调整预览时按键的打击音效音量（0~200%，默认 100%）；确定后立即试听一次，不会修改谱面或音频。",
     L"",
@@ -720,7 +867,7 @@ void LayoutModal() {
     int by = my + mh - 42;
     AddB(g.mbtns, B_MODAL_OK, mx + mw - 16 - 112, by, 112, 30, L"确定 (Enter)", L"确认并应用更改");
     AddB(g.mbtns, B_MODAL_CANCEL, mx + mw - 16 - 112 - 8 - 100, by, 100, 30, L"取消 (Esc)", L"放弃并关闭对话框");
-    if (g.modal == M_NOTE_EDIT || g.modal == M_EVENT_EDIT) {
+    if (g.modal == M_NOTE_EDIT || g.modal == M_EVENT_EDIT || g.modal == M_BLOCK) {
         AddB(g.mbtns, B_MODAL_DEL, mx + 16, by, 110, 30, L"删除 (Del)", L"删除选中的对象");
     }
 }
@@ -738,6 +885,37 @@ int HitTestBtn(int x, int y) {
 // ---------------------------------------------------------------- 坐标 ↔ 时间
 double TimeOfX(int x) { return g.viewStart + (double)(x - g.rcTlPlot.left) / g.pxPerSec; }
 double XOfTime(double t) { return (double)g.rcTlPlot.left + (t - g.viewStart) * g.pxPerSec; }
+
+// 时间轴音符竖线宽度：随缩放按比例变化，1px 起步，最大为原 10px 的 1.5 倍（15px）
+static int TimelineNoteWidthPx() {
+    int w = (int)floor(g.pxPerSec * 0.05 + 0.5);
+    if (w < 1) w = 1;
+    if (w > 15) w = 15;
+    return w;
+}
+// 单个音符代表的竖线/长条在时间轴上的 [left, right) 像素范围；普通音符竖线中心对准对应帧
+static void TimelineNoteBarXRange(const Note& n, double factor, int* outL, int* outR) {
+    double fx0 = XOfTime(AudioOfChartSec(g.cc.tempo.Sec(n.start, factor)));
+    int nw = TimelineNoteWidthPx();
+    if (n.type == 2) {
+        double fx1 = XOfTime(AudioOfChartSec(g.cc.tempo.Sec(n.end, factor)));
+        if (fx1 < fx0) std::swap(fx0, fx1);
+        int x0 = (int)floor(fx0 + 0.5), x1 = (int)floor(fx1 + 0.5);
+        int wd = x1 - x0;
+        if (wd < nw) {
+            int cx = (x0 + x1) / 2;
+            x0 = cx - nw / 2;
+            wd = nw;
+        }
+        if (outL) *outL = x0;
+        if (outR) *outR = x0 + wd;
+    } else {
+        int cx = (int)floor(fx0 + 0.5);
+        int l = cx - nw / 2;
+        if (outL) *outL = l;
+        if (outR) *outR = l + nw;
+    }
+}
 int FrameOfPlotX(int x) {
     int f = FrameOfAudioSec(TimeOfX(x));
     if (f < 0) f = 0;
@@ -777,6 +955,16 @@ void EnsureFrameVisible() {
     double margin = vis * 0.08;
     if (t < g.viewStart + margin) g.viewStart = t - margin;
     else if (t > g.viewStart + vis - margin) g.viewStart = t - vis + margin;
+    ClampView();
+}
+
+// 播放自动跟随：让播放头固定在时间线可见宽度的五分之三处（中心偏右十分之一）
+void FollowFrameAnchor() {
+    double plotW = (double)(g.rcTlPlot.right - g.rcTlPlot.left);
+    if (plotW < 50) return;
+    double t = AudioSecOfFrame(g.frame);
+    double vis = plotW / g.pxPerSec;
+    g.viewStart = t - vis * 0.6;
     ClampView();
 }
 
@@ -968,8 +1156,9 @@ bool HitTimelineNote(POINT pt, int* idx, bool* onTail) {
     for (int i = (int)L.notes.size() - 1; i >= 0; i--) {
         const Note& n = L.notes[(size_t)i];
         if (n.type != 2) continue;
-        double fx1 = XOfTime(AudioOfChartSec(g.cc.tempo.Sec(n.end, factor)));
-        if (fabs(pt.x - fx1) <= 6.0) {
+        int bxL = 0, bxR = 0;
+        TimelineNoteBarXRange(n, factor, &bxL, &bxR);
+        if (fabs(pt.x - bxR) <= 6.0) {
             if (idx) *idx = i;
             if (onTail) *onTail = true;
             return true;
@@ -977,11 +1166,9 @@ bool HitTimelineNote(POINT pt, int* idx, bool* onTail) {
     }
     for (int i = (int)L.notes.size() - 1; i >= 0; i--) {
         const Note& n = L.notes[(size_t)i];
-        double fx0 = XOfTime(AudioOfChartSec(g.cc.tempo.Sec(n.start, factor)));
-        double fx1 = (n.type == 2) ? XOfTime(AudioOfChartSec(g.cc.tempo.Sec(n.end, factor))) : fx0;
-        if (fx1 < fx0) std::swap(fx0, fx1);
-        int x0 = (int)floor(fx0 + 0.5), x1 = (int)floor(fx1 + 0.5);
-        int wd = x1 - x0; if (wd < 10) wd = 10;
+        int x0 = 0, x1 = 0;
+        TimelineNoteBarXRange(n, factor, &x0, &x1);
+        int wd = x1 - x0;
         if (pt.x >= x0 - 3 && pt.x <= x0 + wd + 3) {
             if (idx) *idx = i;
             if (onTail) *onTail = false;
@@ -1168,20 +1355,53 @@ int UiCursorPosInBox(int id, int clickX) {
 }
 
 // ---------------------------------------------------------------- 按钮绘制
-static void PaintBtn(HDC dc, const Btn& b, bool hovered) {
-    COLORREF bg = b.active ? C_BTNA : (hovered ? C_BTNH : C_BTN);
+static void PaintBtn(HDC dc, const Btn& b, bool hovered, bool pressed) {
+    COLORREF bg = pressed ? RGB(28, 72, 125) : (b.active ? C_BTNA : (hovered ? C_BTNH : C_BTN));
     RECT r = b.r;
     FillC(dc, r, bg);
-    FrameC(dc, r, (hovered || b.active) ? C_ACCENT : C_BORDER);
+    FrameC(dc, r, (hovered || pressed || b.active) ? C_ACCENT : C_BORDER);
     RECT tr = r;
-    DrawTextClip(dc, tr, b.label, b.active ? RGB(255, 255, 255) : C_TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE, g_fUi);
+    if (pressed) { tr.top += 1; tr.bottom += 1; }
+    DrawTextClip(dc, tr, b.label, (pressed || b.active) ? RGB(255, 255, 255) : C_TEXT,
+                 DT_CENTER | DT_VCENTER | DT_SINGLELINE, g_fUi);
 }
 
 static void PaintBtns(HDC dc, const std::vector<Btn>& v) {
-    for (size_t i = 0; i < v.size(); i++) PaintBtn(dc, v[i], v[i].id == g.hoverBtn);
+    for (size_t i = 0; i < v.size(); i++)
+        PaintBtn(dc, v[i], v[i].id == g.hoverBtn, v[i].id == g.pressBtn);
 }
 
 // ---------------------------------------------------------------- 预览区
+// 生成与 GPU 背景一致的 CPU 背景缓冲（BGRA，已压暗），供噪域星屑取色
+static void BuildPreviewBgBuffer(int w, int h, std::vector<unsigned char>& bgra) {
+    bgra.assign((size_t)w * h * 4, 0);
+    std::vector<unsigned char> pix;
+    int bw = 0, bh = 0;
+    if (BgLoaded() && BgReadPixels(pix, bw, bh) && bw > 0 && bh > 0) {
+        double scale = std::max((double)w / bw, (double)h / bh);
+        double srcW = w / scale, srcH = h / scale;
+        double ox = (bw - srcW) * 0.5, oy = (bh - srcH) * 0.5;
+        for (int y = 0; y < h; y++) {
+            int sy = (int)floor(oy + (y + 0.5) / scale);
+            if (sy < 0) sy = 0; if (sy >= bh) sy = bh - 1;
+            for (int x = 0; x < w; x++) {
+                int sx = (int)floor(ox + (x + 0.5) / scale);
+                if (sx < 0) sx = 0; if (sx >= bw) sx = bw - 1;
+                const unsigned char* sp = &pix[((size_t)sy * bw + sx) * 4];
+                unsigned char* dp = &bgra[((size_t)y * w + x) * 4];
+                dp[0] = (unsigned char)(sp[0] * 0.36f + 0.5f);
+                dp[1] = (unsigned char)(sp[1] * 0.36f + 0.5f);
+                dp[2] = (unsigned char)(sp[2] * 0.36f + 0.5f);
+                dp[3] = 255;
+            }
+        }
+    } else {
+        for (size_t i = 0; i < (size_t)w * h; i++) {
+            bgra[i * 4 + 0] = 27; bgra[i * 4 + 1] = 20; bgra[i * 4 + 2] = 18; bgra[i * 4 + 3] = 255;
+        }
+    }
+}
+
 static void PaintPreview(HDC dc) {
     RECT r = g.rcPreview;
     FillC(dc, r, RGB(10, 12, 16));
@@ -1211,6 +1431,161 @@ static void PaintPreview(HDC dc) {
     EnsureCompiled();
     double audioSec = g.playing ? g.playTime : AudioSecOfFrame(g.frame);
     double sec = ChartSecOfAudio(audioSec);
+
+    // 噪域（blockAreaList）：官方 1/8 屏掩码 + 位移撕边 + EdgeMask 描边 + ActiveBlock 合成
+    if (!g.chart.blocks.empty()) {
+        std::vector<unsigned char> bgBuf, ovBuf;
+        BuildPreviewBgBuffer(iw, ih, bgBuf);
+        if (RenderBlockOverlay(g.chart.blocks, sec, iw, ih, bgBuf.data(), ovBuf)) {
+            if (gpu) {
+                PreviewGpuOverlay(ovBuf.data(), iw, ih);
+            } else {
+                BITMAPINFO bi;
+                memset(&bi, 0, sizeof(bi));
+                bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bi.bmiHeader.biWidth = iw;
+                bi.bmiHeader.biHeight = -ih;
+                bi.bmiHeader.biPlanes = 1;
+                bi.bmiHeader.biBitCount = 32;
+                bi.bmiHeader.biCompression = BI_RGB;
+                HDC mem = CreateCompatibleDC(dc);
+                void* bits = nullptr;
+                HBITMAP hb = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+                if (mem && hb && bits) {
+                    memcpy(bits, ovBuf.data(), ovBuf.size());
+                    HGDIOBJ old = SelectObject(mem, hb);
+                    BLENDFUNCTION bf;
+                    bf.BlendOp = AC_SRC_OVER; bf.BlendFlags = 0;
+                    bf.SourceConstantAlpha = 255; bf.AlphaFormat = AC_SRC_ALPHA;
+                    AlphaBlend(dc, ix, iy, iw, ih, mem, 0, 0, iw, ih, bf);
+                    SelectObject(mem, old);
+                }
+                if (hb) DeleteObject(hb);
+                if (mem) DeleteDC(mem);
+            }
+        }
+    }
+    // 旧版手绘锯齿边已被上面的官方管线取代（保留循环条件恒假，避免删除大段代码出错）
+    for (size_t bi = 0; bi < 0; bi++) {
+        const BlockArea& blk = g.chart.blocks[bi];
+        BlockEvalState bs = EvalBlockArea(blk, sec);
+        if (!bs.visible || bs.alpha <= 0.004f) continue;
+        SkinTex ntex = bs.active ? SKIN_NOISE_ON : SKIN_NOISE_OFF;
+        bool hasTex = SkinHas(ntex) && SkinW(ntex) > 0 && SkinH(ntex) > 0;
+        float ca = bs.alpha;
+        auto DrawQ = [&](const float sx4[4], const float sy4[4]) {
+            if (gpu) {
+                float gx[4], gy[4];
+                for (int k = 0; k < 4; k++) { gx[k] = sx4[k] - ix; gy[k] = sy4[k] - iy; }
+                if (hasTex) {
+                    PreviewGpuQuad((int)ntex, gx, gy, 1.0f, 1.0f, 1.0f, ca);
+                } else {
+                    float r = bs.active ? 0.42f : 0.78f, gg = bs.active ? 0.06f : 0.24f, b = bs.active ? 0.08f : 0.24f;
+                    float a = bs.active ? 0.82f * ca : 0.38f * ca;
+                    PreviewGpuQuad(-1, gx, gy, r, gg, b, a);
+                }
+            } else if (hasTex) {
+                double cxp = (sx4[0] + sx4[2]) * 0.5, cyp = (sy4[0] + sy4[2]) * 0.5;
+                double ww = hypot(sx4[1] - sx4[0], sy4[1] - sy4[0]);
+                double hh = hypot(sx4[3] - sx4[0], sy4[3] - sy4[0]);
+                double degS = atan2(sy4[1] - sy4[0], sx4[1] - sx4[0]) * 180.0 / 3.14159265358979323846;
+                SkinDrawRot(dc, ntex, (float)cxp, (float)cyp, (float)ww, (float)hh, (float)degS, ca);
+            } else {
+                COLORREF col = bs.active ? RGB(107, 15, 20) : RGB(199, 61, 61);
+                HBRUSH br = CreateSolidBrush(col);
+                HGDIOBJ oldBr = SelectObject(dc, br);
+                POINT pts[4];
+                for (int k = 0; k < 4; k++) { pts[k].x = (int)floor(sx4[k] + 0.5); pts[k].y = (int)floor(sy4[k] + 0.5); }
+                Polygon(dc, pts, 4);
+                SelectObject(dc, oldBr);
+                DeleteObject(br);
+            }
+        };
+        float sx4[4], sy4[4];
+        float sxMin = 1e9f, syMin = 1e9f, sxMax = -1e9f, syMax = -1e9f;
+        for (int k = 0; k < 4; k++) {
+            double px = ix + bs.x[k] * iw;
+            double py = iy + (1.0 - bs.y[k]) * ih;
+            sx4[k] = (float)px; sy4[k] = (float)py;
+            if (sx4[k] < sxMin) sxMin = sx4[k];
+            if (sx4[k] > sxMax) sxMax = sx4[k];
+            if (sy4[k] < syMin) syMin = sy4[k];
+            if (sy4[k] > syMax) syMax = sy4[k];
+        }
+        (void)blk.isSubtract;   // 单独出现时普通/反转噪域视觉相同（叠加规则不同）；统一按矩形铺噪+动态锯齿边渲染
+        DrawQ(sx4, sy4);
+
+        // 流动的锯齿噪域边缘：沿四条边做“分块随机偏移”，偏移图案随时间沿边流动；
+        // 激活深红：亮红粉色边；未激活浅红：浅粉边。
+        {
+            double cxs = (sx4[0] + sx4[1] + sx4[2] + sx4[3]) * 0.25;
+            double cys = (sy4[0] + sy4[1] + sy4[2] + sy4[3]) * 0.25;
+            COLORREF edgeCol = bs.active ? RGB(255, 58, 86) : RGB(255, 150, 168);
+            float edgeA = bs.active ? 0.95f * ca : 0.55f * ca;
+            // 视觉用确定性的分段随机：同一位置在同一个 1/8 秒片内保持方块状，下一片跳变成流动感
+            auto H = [](long long a, long long b) -> double {
+                unsigned long long x = (unsigned long long)a * 0x9E3779B97F4A7C15ULL + (unsigned long long)b * 0xC2B2AE3D27D4EB4FULL;
+                x ^= x >> 33; x *= 0xFF51AFD7ED558CCDULL; x ^= x >> 33; x *= 0xC4CEB9FE1A85EC53ULL; x ^= x >> 33;
+                return (double)(x & 0xFFFFFFULL) / (double)0xFFFFFF;
+            };
+            int tb = (int)floor(sec * 8.0);
+            for (int e = 0; e < 4; e++) {
+                double ax = sx4[e], ay = sy4[e];
+                double bx = sx4[(e + 1) & 3], by = sy4[(e + 1) & 3];
+                double dx = bx - ax, dy = by - ay;
+                double len = hypot(dx, dy);
+                if (len < 6.0) continue;
+                double nx = dy / len, ny = -dx / len;
+                double mx = (ax + bx) * 0.5, my = (ay + by) * 0.5;
+                if ((mx - cxs) * nx + (my - cys) * ny < 0) { nx = -nx; ny = -ny; }   // 朝外
+                int n = (int)ceil(len / 8.0);
+                if (n < 3) n = 3;
+                if (n > 160) n = 160;
+                std::vector<POINT> pts;
+                pts.reserve((size_t)n + 1);
+                double travel = sec * 46.0 * ((e & 1) ? 1.0 : -1.0);   // 沿边方向流动
+                for (int k = 0; k <= n; k++) {
+                    double f = (double)k / (double)n;
+                    double along = f * len;
+                    double pos = along + travel;
+                    long long bin = (long long)floor(pos / 15.0);
+                    double r = H(bin * 131 + e * 977 + 11, tb * 17 + e);
+                    double amp = bs.active ? 7.0 : 4.5;
+                    double off = floor(r * 5.0 - 2.0) * (amp / 2.0);         // 分块台阶（-amp ~ +amp）
+                    if (r > 0.94) off += (bs.active ? 11.0 : 6.0);           // 偶发方形突刺
+                    double px = ax + dx * f + nx * off;
+                    double py = ay + dy * f + ny * off;
+                    POINT p;
+                    if (gpu) { p.x = (LONG)floor(px - ix + 0.5); p.y = (LONG)floor(py - iy + 0.5); }
+                    else { p.x = (LONG)floor(px + 0.5); p.y = (LONG)floor(py + 0.5); }
+                    pts.push_back(p);
+                }
+                if (gpu) {
+                    for (int k = 0; k + 1 <= n; k++) {
+                        PreviewGpuLine((float)pts[(size_t)k].x, (float)pts[(size_t)k].y,
+                                       (float)pts[(size_t)k + 1].x, (float)pts[(size_t)k + 1].y,
+                                       4.5f, 1.0f, 0.15f, 0.30f, 0.24f * edgeA);
+                    }
+                    for (int k = 0; k + 1 <= n; k++) {
+                        PreviewGpuLine((float)pts[(size_t)k].x, (float)pts[(size_t)k].y,
+                                       (float)pts[(size_t)k + 1].x, (float)pts[(size_t)k + 1].y,
+                                       1.7f, GetRValue(edgeCol) / 255.0f, GetGValue(edgeCol) / 255.0f, GetBValue(edgeCol) / 255.0f, edgeA);
+                    }
+                } else {
+                    COLORREF gcol = LerpColor(RGB(10, 12, 18), edgeCol, 0.35 * edgeA);
+                    HPEN glowPen = CreatePen(PS_SOLID, 5, gcol);
+                    HGDIOBJ oldPen = SelectObject(dc, glowPen);
+                    Polyline(dc, pts.data(), (int)pts.size());
+                    SelectObject(dc, oldPen); DeleteObject(glowPen);
+                    COLORREF coreCol = LerpColor(RGB(10, 12, 18), edgeCol, edgeA);
+                    HPEN corePen = CreatePen(PS_SOLID, 2, coreCol);
+                    oldPen = SelectObject(dc, corePen);
+                    Polyline(dc, pts.data(), (int)pts.size());
+                    SelectObject(dc, oldPen); DeleteObject(corePen);
+                }
+            }
+        }
+    }
 
     // 判定线（与 RPE Next 一致：先适配 positionScale，再按父线合成；每帧只求值一次所有线）
     std::vector<LState> allLs;
@@ -1271,6 +1646,18 @@ static void PaintPreview(HDC dc) {
                 const Note& n = L.notes[ni];
                 bool isHold = (n.type == 2);
                 if ((pass == 0) != isHold) continue;
+                // 先按音符起止时间裁剪：整首歌成千上万个音符不再每帧逐个求值（远离当前时间的直接跳过）
+                if (li < (int)g.cc.lines.size()) {
+                    const CLine& clTime = g.cc.lines[(size_t)li];
+                    if (ni < clTime.nStartSec.size() && ni < clTime.nEndSec.size()) {
+                        double t0 = clTime.nStartSec[ni], t1 = clTime.nEndSec[ni];
+                        // 速度冻结（speed=0）的判定线上，音符 floor 与当前线 floor 相同，会一直停在
+                        // 判定线上（旧谱常见：黄 Drag 贴在长条底部充当“会变黄的判定线”）。
+                        // 这类静态音符不能按起止时间 ±12s 裁掉，否则会整段消失。
+                        bool frozenOnLine = ni < clTime.nStartFloor.size() && fabs(clTime.nStartFloor[ni] - ls.floor) < 1e-3;
+                        if (!frozenOnLine && (t1 < sec - 12.0 || t0 > sec + 12.0)) continue;
+                    }
+                }
                 NoteGeo ng = EvalNoteAt(g.cc, g.chart, li, (int)ni, ls, sec, psx, psy);
                 if (!ng.visible) continue;
                 double sx = cx + ng.x * s, sy = cy - ng.y * s;
@@ -1404,6 +1791,7 @@ static void PaintPreview(HDC dc) {
                 if (n.isFake) continue;
                 if (ni >= cl.nStartSec.size() || ni >= cl.nEndSec.size()) continue;
                 double t0 = cl.nStartSec[ni], t1 = cl.nEndSec[ni];
+                if (t0 > sec + 1e-9 || t1 < loBound - 1e-9) continue;
                 if (n.type != 2) {
                     if (!(t0 > loBound + 1e-9 && t0 <= sec + 1e-9)) continue;
                     if (sec - t0 < 0 || sec - t0 >= life) continue;
@@ -1586,6 +1974,7 @@ static void PaintTimelineBody(HDC dc, bool drawCursor) {
     // ---- 行头标签（不裁剪）----
     DrawT(dc, RECT{ tr.left + 6, g.rcTlRuler.top, plotL - 4, g.rcTlRuler.bottom }, L"拍 / 时间", C_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE, g_fS);
     DrawT(dc, RECT{ tr.left + 6, g.rcTlNotes.top, plotL - 4, g.rcTlNotes.bottom }, L"音符", C_ACCENT2, DT_LEFT | DT_VCENTER | DT_SINGLELINE, g_fS);
+    DrawT(dc, RECT{ tr.left + 6, g.rcTlKeys.top - 3, tr.right < plotL ? tr.right : plotL - 4, g.rcTlKeys.bottom + 5 }, L"关键帧", g.showKeyFrames ? RGB(255, 214, 64) : C_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE, g_fS);
     for (int t = 0; t < TR_COUNT; t++) {
         RECT lr = { tr.left + 6, g.rcTlRows[t].top, tr.left + 72, g.rcTlRows[t].bottom };
         DrawT(dc, lr, TrackName(t), C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE, g_fS);
@@ -1647,20 +2036,17 @@ static void PaintTimelineBody(HDC dc, bool drawCursor) {
         double factor = curL.bpmFactor > 0.01 ? curL.bpmFactor : 1.0;
         for (int i = 0; i < (int)curL.notes.size(); i++) {
             const Note& n = curL.notes[(size_t)i];
-            double tx0 = AudioOfChartSec(g.cc.tempo.Sec(n.start, factor));
-            double tx1 = (n.type == 2) ? AudioOfChartSec(g.cc.tempo.Sec(n.end, factor)) : tx0;
-            double fx0 = XOfTime(tx0), fx1 = XOfTime(tx1);
-            if (fx1 < fx0) std::swap(fx0, fx1);
-            if (fx1 < plotL - 30 || fx0 > plotR + 30) continue;
-            int x0 = (int)floor(fx0 + 0.5), x1 = (int)floor(fx1 + 0.5);
-            int wd = x1 - x0; if (wd < 10) wd = 10;
+            int x0 = 0, x1 = 0;
+            TimelineNoteBarXRange(n, factor, &x0, &x1);
+            if (x1 < plotL - 30 || x0 > plotR + 30) continue;
+            int wd = x1 - x0; if (wd < 1) wd = 1;
             RECT mr = { x0, nr.top + 5, x0 + wd, nr.bottom - 5 };
             COLORREF col = NoteColor(n.type);
             if (n.isFake) col = LerpColor(col, RGB(100, 100, 110), 0.55);
             else if (!n.above) col = LerpColor(col, RGB(40, 44, 56), 0.35);
             FillC(dc, mr, col);
             bool sel = IsNoteSel(i);
-            if (!denseView || sel) FrameC(dc, mr, sel ? RGB(255, 255, 255) : RGB(12, 14, 18));
+            if (sel || (!denseView && wd >= 4)) FrameC(dc, mr, sel ? RGB(255, 255, 255) : RGB(12, 14, 18));
             if (sel) FrameC(dc, RECT{ mr.left - 1, mr.top - 1, mr.right + 1, mr.bottom + 1 }, RGB(255, 255, 255));
             if (n.type == 2 && !denseView) {
                 // Hold 尾部手柄圆点（使用缓存的画刷，避免每个 Hold 都创建 GDI 对象）
@@ -1801,6 +2187,68 @@ static void PaintTimelineBody(HDC dc, bool drawCursor) {
         }
     }
 
+    // ---- 关键帧（采音帧）条：只画 1px 细竖线，落在独立条带内，不框住/遮挡音符与事件 ----
+    {
+        RECT kb = g.rcTlKeys;
+        FillC(dc, kb, RGB(19, 24, 33));
+        FrameC(dc, RECT{ kb.left - 1, kb.top - 1, kb.right + 1, kb.bottom + 1 }, C_BORDER);
+        if (g.showKeyFrames && g.doc.hasAudio && !g.keyFrames.empty()) {
+            // 关键帧竖线颜色按概率映射：t = sqrt((p-阈值)/(1-阈值))
+            // 色带与响度一致：绿 -> 黄绿 -> 黄 -> 橙 -> 亮红 -> 红（最强为红）
+            const float kfTh = 0.495f;
+            struct KfStop { float t; COLORREF c; };
+            static const KfStop kfStops[] = {
+                { 0.00f, RGB( 52, 211, 153) },
+                { 0.20f, RGB(163, 230,  53) },
+                { 0.40f, RGB(250, 204,  21) },
+                { 0.60f, RGB(251, 146,  60) },
+                { 0.80f, RGB(248, 113, 113) },
+                { 1.00f, RGB(220,  38,  38) },
+            };
+            const int nKfStops = (int)(sizeof(kfStops) / sizeof(kfStops[0]));
+            const int KF_LEVELS = 32;
+            HPEN kfPens[KF_LEVELS];
+            for (int k = 0; k < KF_LEVELS; k++) {
+                float q = (float)k / (float)(KF_LEVELS - 1);
+                COLORREF col = kfStops[nKfStops - 1].c;
+                for (int si = 0; si < nKfStops - 1; si++) {
+                    if (q >= kfStops[si].t && q <= kfStops[si + 1].t) {
+                        float u = (q - kfStops[si].t) / (kfStops[si + 1].t - kfStops[si].t);
+                        col = LerpColor(kfStops[si].c, kfStops[si + 1].c, u);
+                        break;
+                    }
+                }
+                kfPens[k] = CreatePen(PS_SOLID, 1, col);
+            }
+            int kbSaved = SaveDC(dc);
+            IntersectClipRect(dc, kb.left, kb.top, kb.right, kb.bottom + 1);
+            int lastX = -100000;
+            for (size_t i = 0; i < g.keyFrames.size(); i++) {
+                int f = g.keyFrames[i].frame;
+                double tx = (double)f / 1000.0;
+                int x = (int)floor(XOfTime(tx) + 0.5);
+                if (x < plotL) continue;
+                if (x > plotR) break;
+                if (x == lastX) continue;   // 多帧映射到同一像素时只画一次，不向两侧扩展
+                lastX = x;
+                float p = 0.0f;
+                if (f >= 0 && f < (int)g.kfCache.prob.size()) p = g.kfCache.prob[(size_t)f];
+                float t = (p - kfTh) / (1.0f - kfTh);
+                if (t < 0.0f) t = 0.0f;
+                if (t > 1.0f) t = 1.0f;
+                int lv = (int)(t * (KF_LEVELS - 1) + 0.5f);
+                if (lv < 0) lv = 0;
+                if (lv >= KF_LEVELS) lv = KF_LEVELS - 1;
+                HGDIOBJ kfo = SelectObject(dc, kfPens[lv]);
+                MoveToEx(dc, x, kb.top, nullptr);
+                LineTo(dc, x, kb.bottom - 1);
+                SelectObject(dc, kfo);
+            }
+            for (int k = 0; k < KF_LEVELS; k++) DeleteObject(kfPens[k]);
+            RestoreDC(dc, kbSaved);
+        }
+    }
+
     // ---- 框选矩形 ----
     if (g.dragMode == 5) {
         RECT br = g.boxSelRect;
@@ -1837,21 +2285,23 @@ static void PaintTimelineBody(HDC dc, bool drawCursor) {
         FillC(dc, RECT{ th.left + 1, th.top, th.right - 1, th.bottom }, hot ? C_ACCENT : RGB(70, 92, 122));
     }
 
-    // 未加载音频提示（不呈现波形：谱面编辑器只用音频做预览播放）
-    if (!g.doc.hasAudio && !g.loading) {
+    // 未加载音频提示（不呈现波形：没导入音频也可以直接静音预览谱面）
+    if (!g.doc.hasAudio && !g.loading && !g.playing) {
         RECT mr = { plotL + 10, g.rcTlNotes.top + 34, plotR - 10, g.rcTlRows[TR_COUNT - 1].bottom };
-        DrawTextClip(dc, mr, L"尚未导入音频：点「导入音频」选择歌曲（只用于预览播放与打击音效）", C_DIM, DT_CENTER | DT_VCENTER | DT_SINGLELINE, g_fS);
+        DrawTextClip(dc, mr, L"尚未导入音频：可直接点播放静音预览（播到最后一个事件或音符（取最大帧）为止），或点「导入音频」选择歌曲", C_DIM, DT_CENTER | DT_VCENTER | DT_SINGLELINE, g_fS);
     }
-    // 音频时长标记（终点）：谱面与音频同时结束
-    if (g.doc.hasAudio && !g.loading) {
-        double endT = AudioDuration();
-        int ex = (int)floor(XOfTime(endT) + 0.5);
-        if (ex >= plotL && ex <= plotR) {
-            HPEN p = CreatePen(PS_SOLID, 1, RGB(120, 220, 160));
-            HGDIOBJ old = SelectObject(dc, p);
-            MoveToEx(dc, ex, plotT, nullptr); LineTo(dc, ex, plotB);
-            SelectObject(dc, old);
-            DeleteObject(p);
+    // 预览结束标记（有音频 = 音频结尾；无音频 = 最后一个事件或音符（取最大帧））
+    if (!g.loading) {
+        double endT = PreviewEndAudio();
+        if (endT > 0.0) {
+            int ex = (int)floor(XOfTime(endT) + 0.5);
+            if (ex >= plotL && ex <= plotR) {
+                HPEN p = CreatePen(PS_SOLID, 1, RGB(120, 220, 160));
+                HGDIOBJ old = SelectObject(dc, p);
+                MoveToEx(dc, ex, plotT, nullptr); LineTo(dc, ex, plotB);
+                SelectObject(dc, old);
+                DeleteObject(p);
+            }
         }
     }
 }
@@ -1899,6 +2349,10 @@ static void PaintTimeline(HDC dc) {
     mix(g.doc.hasAudio ? 1u : 0u); mix(g.loading ? 1u : 0u); mixD(AudioDuration());
     mix((unsigned long long)(g.lastMouse.x + 32768)); mix((unsigned long long)(g.lastMouse.y + 32768));
     mix(g.hoverBtn); mix((unsigned long long)g.rcTlHScroll.left); mix((unsigned long long)g.rcTlHScroll.right);
+    // 关键帧叠加层也属于时间轴缓存内容：分析完成/开关切换后必须让缓存失效，不能等点击时间轴才刷新
+    mix(g.showKeyFrames ? 1u : 0u);
+    mix((unsigned long long)g.keyFrames.size());
+    for (size_t i = 0; i < g.keyFrames.size(); i++) mix((unsigned long long)g.keyFrames[i].frame);
     RECT r = g.rcTimeline;
     int rw = r.right - r.left, rh = r.bottom - r.top;
     if (rw <= 0 || rh <= 0) return;
@@ -2167,7 +2621,7 @@ static void PaintEventPreview(HDC dc) {
     else
         s2 = WFormat(L"s=%s → e=%s   f(50%%)=%s   y(50%%)=%.1f%%", FmtNum(s).c_str(), FmtNum(e).c_str(), FmtNum(mid).c_str(), midAmt * 100.0);
     RECT r2 = { rc.left + 10, iy + 19, rc.right - 10, iy + 39 };
-    DrawT(dc, r2, s2, C_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fS);
+    DrawTextClip(dc, r2, s2, C_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fS);
 }
 
 // 点描述窗口：正方形画布。显示固定端点、中间点、曲线；开启添加点时显示灰色虚点与虚线预览，支持鼠标选点/拖点
@@ -2376,7 +2830,42 @@ static void PaintModal(HDC dc) {
         for (size_t k = 0; k < g.fields.size(); k++) if (g.fields[k].visible) visN++;
         int leftBottom = g.rcModal.top + 52 + visN * 32 + 40;
         int prevBottom = g.rcEvPrev.bottom;
-        int hy = ((leftBottom > prevBottom) ? leftBottom : prevBottom) + 6;
+        int listBottom = 0;
+        // 勾选“内置缓动”时，在勾选框下方、预览框左侧的空地里展示全部 29 种缓动（4 列 × 8 行，当前值高亮）
+        if (g.editingEvTmp.curve == CM_EASE) {
+            int listLeft = g.rcModal.left + 232;
+            int listRight = g.rcEvPrev.left - 16;
+            int listTop = leftBottom;
+            int cols = 4, rows = 8, cellH = 17;
+            if (listRight - listLeft >= 200) {
+                int listW = listRight - listLeft;
+                int cellW = listW / cols;
+                int listH = rows * cellH;
+                RECT box = { listLeft, listTop, listRight, listTop + listH };
+                FillC(dc, box, RGB(15, 20, 29));
+                FrameC(dc, box, C_BORDER);
+                int curEz = LiveFieldInt(5, 1);
+                for (int e = 1; e <= 29; e++) {
+                    int idx = e - 1;
+                    int col = idx / rows;
+                    int rw = idx % rows;
+                    int x0 = listLeft + 4 + col * cellW;
+                    int y0 = listTop + 1 + rw * cellH;
+                    RECT ir = { x0, y0, x0 + cellW - 4, y0 + cellH - 1 };
+                    bool on = (e == curEz);
+                    if (on) FillC(dc, ir, RGB(32, 54, 82));
+                    std::wstring nm = EasingName(e);
+                    size_t sp = nm.find(L" (");
+                    if (sp != std::wstring::npos) nm = nm.substr(0, sp);
+                    std::wstring line = WFormat(L"%d %s", e, nm.c_str());
+                    DrawTextClip(dc, RECT{ ir.left + 3, ir.top, ir.right - 1, ir.bottom }, line,
+                                 on ? RGB(255, 255, 255) : C_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE, g_fXS);
+                }
+                listBottom = listTop + listH;
+            }
+        }
+        int hy = ((leftBottom > prevBottom ? leftBottom : prevBottom) > listBottom
+                  ? (leftBottom > prevBottom ? leftBottom : prevBottom) : listBottom) + 6;
         for (int k = 0; k < 5; k++) {
             if (hy + 18 > g.rcModal.bottom - 46) break;
             RECT hr = { g.rcModal.left + 14, hy, g.rcModal.right - 20, g.rcModal.bottom - 46 };
@@ -2413,15 +2902,15 @@ static void PaintRight(HDC dc) {
 
     // ---- 音符添加（按钮打开弹窗；主页面上不放修改输入框） ----
     DrawTextClip(dc, RECT{ rx, RL.yCap1, rx + rw, RL.yAdd }, L"音符添加（弹窗编辑，1 帧 = 1 ms）", C_ACCENT2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fB);
-    DrawT(dc, RECT{ rx, RL.yTip1, rx + rw, RL.yTip1 + 20 }, L"点按钮或 Q/W/E/R 打开弹窗填写后确定", C_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fS);
+    DrawTextClip(dc, RECT{ rx, RL.yTip1, rx + rw, RL.yTip1 + 20 }, L"点按钮或 Q/W/E/R 打开弹窗填写后确定", C_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fS);
 
     // ---- 选中音符 ----
     DrawTextClip(dc, RECT{ rx, RL.yCap2, rx + rw, RL.yAct }, L"选中音符（Shift 多选 / 框选）", C_ACCENT2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fB);
-    DrawT(dc, RECT{ rx, RL.yTip2, rx + rw, RL.yTip2 + 20 }, L"双击音符或按 Enter 打开属性弹窗修改", C_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fS);
+    DrawTextClip(dc, RECT{ rx, RL.yTip2, rx + rw, RL.yTip2 + 20 }, L"双击音符或按 Enter 打开属性弹窗修改", C_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fS);
 
-    // ---- 选中事件 ----
-    DrawTextClip(dc, RECT{ rx, RL.yCap3, rx + rw, RL.yEvC }, L"选中事件", C_ACCENT2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fB);
-    DrawT(dc, RECT{ rx, RL.yTip3, rx + rw, RL.yTip3 + 20 }, L"双击事件或按 Enter 打开属性弹窗修改", C_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fS);
+    // ---- 判定线事件 ----
+    DrawTextClip(dc, RECT{ rx, RL.yCap3, rx + rw, RL.yEvC }, L"判定线事件", C_ACCENT2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fB);
+    DrawTextClip(dc, RECT{ rx, RL.yTip3, rx + rw, RL.yTip3 + 20 }, L"双击事件或按 Enter 打开属性弹窗修改", C_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fS);
 
     // ---- 判定线 / 事件层信息 ----
     DrawTextClip(dc, RECT{ rx, RL.yCap4, rx + rw, RL.yLineNav }, L"判定线 / 事件层信息", C_ACCENT2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fB);
@@ -2430,12 +2919,12 @@ static void PaintRight(HDC dc) {
     if (infoY < g.rcRight.bottom - 14) {
         RECT info = { rx, infoY, rx + rw, g.rcRight.bottom - 4 };
         std::wstring s;
-        s += WFormat(L"线 %d/%d：%s | 事件层 %d/%d | 音符 %d 个", g.chart.curLine + 1, (int)g.chart.lines.size(), L.name.c_str(),
+        s += WFormat(L"线 %d/%d：%s | 事件层 %d/%d | 音符 %d 个\n", g.chart.curLine + 1, (int)g.chart.lines.size(), L.name.c_str(),
                      g.chart.curLayer + 1, (int)L.layers.size(), (int)L.notes.size());
-        s += WFormat(L"\n贴图 %s | 锚点 %.2f,%.2f | 父线 %d | zOrder %s | BPM×%s", L.texture.c_str(), L.anchorX, L.anchorY, L.father,
-                     FmtNum(L.zOrder).c_str(), FmtNum(L.bpmFactor).c_str());
-        s += WFormat(L"\n偏移 %d ms | 时长 %.3fs（%d 帧）", (int)floor(g.chart.offset + 0.5),
-                     AudioDuration(), MaxFrame());
+        s += WFormat(L"贴图 %s | 锚点 %.2f,%.2f | 父线 %d\n", L.texture.c_str(), L.anchorX, L.anchorY, L.father);
+        s += WFormat(L"zOrder %s | BPM×%s\n", FmtNum(L.zOrder).c_str(), FmtNum(L.bpmFactor).c_str());
+        s += WFormat(L"偏移 %d ms | 时长 %.3fs（%d 帧）", (int)floor(g.chart.offset + 0.5),
+                     TotalDuration(), MaxFrame());
         DrawWrapText(dc, info, s, C_TEXT, g_fS, 18);
     }
 }
@@ -2449,16 +2938,59 @@ static void PaintLeft(HDC dc) {
     RECT ll = g.rcLineList;
     FillC(dc, ll, RGB(14, 19, 27));
     FrameC(dc, ll, C_BORDER);
-    int rowH = 24;
-    for (int i = 0; i < (int)g.chart.lines.size(); i++) {
-        int y = ll.top + i * rowH;
-        if (y + rowH > ll.bottom) break;
+    const int rowH = 24;
+    int n = (int)g.chart.lines.size();
+    int viewH = ll.bottom - ll.top;
+    if (viewH < 1) viewH = 1;
+    double contentH = (double)n * rowH;
+    double maxScroll = contentH > viewH ? contentH - viewH : 0.0;
+    // 只在“当前判定线索引变化”时自动滚入可见区；手动滚轮/拖滚动条后不再每帧把视图拉回当前线
+    if (g.chart.curLine >= 0 && g.chart.curLine != g.lineListCurLine) {
+        g.lineListCurLine = g.chart.curLine;
+        double top = (double)g.chart.curLine * rowH;
+        double bot = top + rowH;
+        if (top < g.lineListScrollTarget) g.lineListScrollTarget = top;
+        else if (bot > g.lineListScrollTarget + viewH) g.lineListScrollTarget = bot - viewH;
+    }
+    if (g.lineListScrollTarget < 0) g.lineListScrollTarget = 0;
+    if (g.lineListScrollTarget > maxScroll) g.lineListScrollTarget = maxScroll;
+    if (g.lineListScroll < 0) g.lineListScroll = 0;
+    if (g.lineListScroll > maxScroll) g.lineListScroll = maxScroll;
+
+    bool hasScroll = contentH > viewH;
+    int listRight = ll.right - (hasScroll ? 11 : 1);
+    int first = (int)floor(g.lineListScroll / rowH);
+    int saved = SaveDC(dc);
+    IntersectClipRect(dc, ll.left + 1, ll.top + 1, listRight, ll.bottom - 1);
+    for (int r = -1; r <= viewH / rowH + 1; r++) {
+        int i = first + r;
+        if (i < 0 || i >= n) continue;
+        int y = ll.top + (int)floor((double)i * rowH - g.lineListScroll + 0.5);
+        if (y >= ll.bottom || y + rowH <= ll.top) continue;
         const Line& L = g.chart.lines[(size_t)i];
-        RECT rr = { ll.left + 1, y, ll.right - 1, y + rowH - 1 };
+        RECT rr = { ll.left + 1, y, listRight, y + rowH - 1 };
         if (i == g.chart.curLine) FillC(dc, rr, C_BTNA);
         else if (i % 2) FillC(dc, rr, RGB(19, 25, 35));
         std::wstring s = WFormat(L"%d. %s  ♪%d", i + 1, L.name.c_str(), (int)L.notes.size());
-        DrawTextClip(dc, rr, s, i == g.chart.curLine ? RGB(255, 255, 255) : C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fUi);
+        DrawTextClip(dc, rr, s, i == g.chart.curLine ? RGB(255, 255, 255) : C_TEXT,
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fUi);
+    }
+    RestoreDC(dc, saved);
+    if (hasScroll) {
+        int trackTop = ll.top + 2, trackBot = ll.bottom - 2;
+        int trackH = trackBot - trackTop;
+        RECT tr = { ll.right - 8, trackTop, ll.right - 3, trackBot };
+        FillC(dc, tr, RGB(26, 34, 47));
+        int thumbH = (int)floor((double)trackH * (double)viewH / contentH + 0.5);
+        if (thumbH < 18) thumbH = 18;
+        if (thumbH > trackH) thumbH = trackH;
+        int travel = trackH - thumbH;
+        double frac = maxScroll > 1e-9 ? g.lineListScroll / maxScroll : 0.0;
+        if (frac < 0) frac = 0;
+        if (frac > 1) frac = 1;
+        int thumbY = trackTop + (int)floor((double)travel * frac + 0.5);
+        RECT th = { ll.right - 8, thumbY, ll.right - 3, thumbY + thumbH };
+        FillC(dc, th, g.dragMode == 12 ? C_ACCENT : C_ACCENT2);
     }
     if (g.chart.lines.empty())
         DrawT(dc, ll, L"（无判定线）", C_DIM, DT_CENTER | DT_VCENTER | DT_SINGLELINE, g_fS);
@@ -2467,6 +2999,7 @@ static void PaintLeft(HDC dc) {
 void PaintAll(HDC dc) {
     bool lite = g_litePaint;   // 播放时定时刷新只重画预览/时间轴/读数，静态面板沿用后台缓冲里的上一帧
     g_litePaint = false;
+    if (!lite) ClearTextScrollItems();
     auto paintTopInfo = [&](bool full) {
         if (full) {
             FillC(dc, g.rcTop2, C_PANEL);
@@ -2494,7 +3027,7 @@ void PaintAll(HDC dc) {
         double bpm = g.cc.tempo.BpmAtBeat(b > 0 ? b : 0);
         RECT info = g.rcTop2Info;
         if (!full) FillC(dc, info, C_PANEL);
-        std::wstring s = WFormat(L"时间 %s   拍 %.3f   BPM %.2f   帧 %d / %d   时长 %.3fs", TimeStrMs(a).c_str(), b, bpm, g.frame, MaxFrame(), AudioDuration());
+        std::wstring s = WFormat(L"时间 %s   拍 %.3f   BPM %.2f   帧 %d / %d   时长 %.3fs", TimeStrMs(a).c_str(), b, bpm, g.frame, MaxFrame(), TotalDuration());
         DrawTextClip(dc, info, s, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fUi);
     };
 
@@ -2523,7 +3056,7 @@ void PaintAll(HDC dc) {
             const RECT& br = g.btns[i].r;
             bool overTop = !(br.right <= 0 || br.left >= g.W || br.bottom <= g.rcTop2.top || br.top >= g.rcTop2.bottom);
             bool overTlHead = !(br.right <= g.rcTimeline.left || br.left >= g.rcTimeline.right || br.bottom <= g.rcTlHead.top || br.top >= g.rcTlHead.bottom);
-            if (overTop || overTlHead) PaintBtn(dc, g.btns[i], g.btns[i].id == g.hoverBtn);
+            if (overTop || overTlHead) PaintBtn(dc, g.btns[i], g.btns[i].id == g.hoverBtn, g.btns[i].id == g.pressBtn);
         }
     }
 
@@ -2555,6 +3088,77 @@ void PaintAll(HDC dc) {
         DrawTextClip(dc, tr, s, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fUi);
     }
 
+    // ---------- 打开谱面等同步耗时操作的加载遮罩 ----------
+    if (g.busy) {
+        int bw = 470, bh = 76;
+        int bx = g.rcPreview.left + (g.rcPreview.right - g.rcPreview.left) / 2 - bw / 2;
+        int by = g.rcPreview.top + (g.rcPreview.bottom - g.rcPreview.top) / 2 - bh / 2;
+        RECT rr = { bx, by, bx + bw, by + bh };
+        RectC(dc, rr, RGB(14, 19, 28), C_ACCENT);
+        RECT tr = { bx + 14, by + 8, bx + bw - 14, by + 40 };
+        DrawTextClip(dc, tr, g.busyText.empty() ? L"正在加载…" : g.busyText, C_TEXT,
+                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fUi);
+        RECT track = { bx + 14, by + bh - 24, bx + bw - 14, by + bh - 14 };
+        FillC(dc, track, RGB(26, 36, 50));
+        int tw2 = track.right - track.left;
+        int seg = 110;
+        unsigned long long tick = GetTickCount64();
+        int off = (int)((tick / 10) % (unsigned long long)(tw2 + seg)) - seg;
+        int l = track.left + (off < 0 ? 0 : off);
+        int r = track.left + off + seg;
+        if (r > track.right) r = track.right;
+        if (l < track.left) l = track.left;
+        if (r > l) {
+            RECT bar = { l, track.top, r, track.bottom };
+            FillC(dc, bar, C_ACCENT);
+        }
+        // 转圈提示（右上角小圆环，按时间旋转）
+        {
+            int ccx = bx + bw - 26, ccy = by + 22, rad = 9;
+            for (int k = 0; k < 8; k++) {
+                double ang = ((tick / 60) % 8 + k) * 3.14159265358979323846 / 4.0;
+                int x1 = ccx + (int)(cos(ang) * rad), y1 = ccy + (int)(sin(ang) * rad);
+                int x2 = ccx + (int)(cos(ang) * (rad - 5)), y2 = ccy + (int)(sin(ang) * (rad - 5));
+                COLORREF c = LerpColor(RGB(30, 44, 62), C_ACCENT, (double)(8 - k) / 8.0);
+                HPEN pen = CreatePen(PS_SOLID, 2, c);
+                HGDIOBJ old = SelectObject(dc, pen);
+                MoveToEx(dc, x1, y1, nullptr); LineTo(dc, x2, y2);
+                SelectObject(dc, old); DeleteObject(pen);
+            }
+        }
+    }
+
+    // ---------- 后台关键帧分析提示（与 AAr 相同的小黄字，不遮挡编辑） ----------
+    if (g.kfBusy) {
+        float pr = g.kfProgress;
+        if (pr < 0.0f) pr = 0.0f;
+        if (pr > 1.0f) pr = 1.0f;
+        int pct = (int)(pr * 100.0f + 0.5f);
+        RECT tr = { g.rcPreview.left + 8, g.rcPreview.top + 8,
+                    g.rcPreview.right - 8, g.rcPreview.top + 34 };
+        int sp = SaveDC(dc);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(255, 214, 64));
+        HFONT old = (HFONT)SelectObject(dc, g_fUi);
+        wchar_t msg[96];
+        swprintf(msg, 96, L"正在后台分析关键帧… %d%%", pct);
+        DrawTextW(dc, msg, -1, &tr,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(dc, old);
+        RestoreDC(dc, sp);
+        // 细进度条：始终显示在当前预览区顶部文字下方
+        int bx0 = g.rcPreview.left + (g.rcPreview.right - g.rcPreview.left) / 4;
+        int bx1 = g.rcPreview.right - (g.rcPreview.right - g.rcPreview.left) / 4;
+        int by0 = g.rcPreview.top + 36;
+        int bh = 5;
+        if (bx1 > bx0 + 4) {
+            RECT bg = { bx0, by0, bx1, by0 + bh };
+            FillC(dc, bg, RGB(30, 44, 62));
+            RECT fg = { bx0, by0, bx0 + (int)((bx1 - bx0) * pr + 0.5f), by0 + bh };
+            if (fg.right > fg.left) FillC(dc, fg, RGB(255, 214, 64));
+        }
+    }
+
     // ---------- 状态栏 ----------
     FillC(dc, g.rcStatus, C_PANEL2);
     {
@@ -2569,11 +3173,15 @@ void PaintAll(HDC dc) {
         } else {
             ar = L"未加载音频";
         }
+        int tgL = g.rcPageToggle.left - 8;
+        int tgR = g.rcPageToggle.right + 8;
+        int rightAvail = g.W - tgR - 8;
+        if (rightAvail < 80) rightAvail = 80;
         int arW = TextW(dc, ar, g_fS) + 16;
-        if (arW > g.W / 2) arW = g.W / 2;
+        if (arW > rightAvail) arW = rightAvail;
         RECT sr2 = { g.W - arW, g.rcStatus.top + 1, g.W - 8, g.rcStatus.bottom };
         DrawTextClip(dc, sr2, ar, g.doc.hasAudio ? C_ACCENT2 : C_DIM, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fS);
-        RECT sr = { 10, g.rcStatus.top + 1, sr2.left - 6, g.rcStatus.bottom };
+        RECT sr = { 10, g.rcStatus.top + 1, tgL > 60 ? tgL : 60, g.rcStatus.bottom };
         if (!g.notice.empty()) {
             DrawTextClip(dc, sr, g.notice, C_ACCENT2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fUi);
         } else {
@@ -2582,6 +3190,7 @@ void PaintAll(HDC dc) {
             DrawTextClip(dc, sr, st, C_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, g_fUi);
         }
     }
+    PaintPageSwitch(dc);
 
     // ---------- 模态框 ----------
     if (g.modal != M_NONE) {
@@ -2590,10 +3199,18 @@ void PaintAll(HDC dc) {
 
     // ---------- 悬停提示（tooltip，约 10 字功能说明）----------
     if (g.tipVisible && g.hoverBtn > 0 && !g.loading) {
-        const std::vector<Btn>& v = (g.modal != M_NONE) ? g.mbtns : g.btns;
+        std::wstring dynamicTip;
         const std::wstring* tip = nullptr;
-        for (size_t i = 0; i < v.size(); i++) {
-            if (v[i].id == g.hoverBtn && !v[i].tip.empty()) { tip = &v[i].tip; break; }
+        if (g.hoverBtn == 900000 && g.kfTipFrame >= 0) {
+            float kp = 0.0f;
+            if (g.kfTipFrame < (int)g.kfCache.prob.size()) kp = g.kfCache.prob[(size_t)g.kfTipFrame];
+            dynamicTip = WFormat(L"关键帧 帧 %d · 强度 %.3f", g.kfTipFrame, kp);
+            tip = &dynamicTip;
+        } else {
+            const std::vector<Btn>& v = (g.modal != M_NONE) ? g.mbtns : g.btns;
+            for (size_t i = 0; i < v.size(); i++) {
+                if (v[i].id == g.hoverBtn && !v[i].tip.empty()) { tip = &v[i].tip; break; }
+            }
         }
         if (tip) {
             int tw = TextW(dc, *tip, g_fUi) + 18;
@@ -2634,4 +3251,18 @@ void PaintAll(HDC dc) {
             g.tipRect = trr;
         }
     }
+}
+
+// ---------- 底部二选一页面滑钮：PhiraEditor / 音频分析器 ----------
+void PaintPageSwitch(HDC dc) {
+    if (g.rcPageToggle.right <= g.rcPageToggle.left) return;
+    RECT all = g.rcPageToggle;
+    FillC(dc, all, RGB(14, 20, 30));
+    FrameC(dc, all, RGB(78, 94, 118));
+    bool aar = (g.workPage == 1);
+    RECT act = aar ? g.rcPageAAr : g.rcPagePEr;
+    FillC(dc, act, RGB(255, 196, 64));
+    COLORREF cOn = RGB(20, 20, 20), cOff = RGB(170, 186, 206);
+    DrawT(dc, g.rcPagePEr, L"PhiraEditor", aar ? cOff : cOn, DT_CENTER | DT_VCENTER | DT_SINGLELINE, g_fUi);
+    DrawT(dc, g.rcPageAAr, L"音频分析器", aar ? cOn : cOff, DT_CENTER | DT_VCENTER | DT_SINGLELINE, g_fUi);
 }

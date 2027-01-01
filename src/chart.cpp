@@ -93,14 +93,7 @@ Line Chart::MakeLine(const std::wstring& nm) const {
     l.texture = L"line.png";
     l.anchorX = 0.5; l.anchorY = 0.5;
     l.father = -1; l.isCover = 1; l.zOrder = 0; l.bpmFactor = 1.0;
-    Layer base;
-    // 第 0 层垫底事件：全曲有效
-    double endB = 9999.0;
-    Ev a; a.start = 0; a.end = endB; a.s = 255; a.e = 255; a.easing = 1; base.tr[TR_ALPHA].push_back(a);
-    Ev mx = a; mx.s = 0; mx.e = 0; base.tr[TR_MOVEX].push_back(mx);
-    Ev my = a; my.s = 0; my.e = 0; base.tr[TR_MOVEY].push_back(my);
-    Ev rt = a; rt.s = 0; rt.e = 0; base.tr[TR_ROTATE].push_back(rt);
-    Ev sp = a; sp.s = 10; sp.e = 10; base.tr[TR_SPEED].push_back(sp);   // RPE Next createLine 默认流速 10
+    Layer base;                 // 空事件层：新判定线没有任何事件（默认值由预览求值时的默认规则提供）
     l.layers.push_back(base);
     return l;
 }
@@ -114,10 +107,9 @@ void Chart::NewDefault(const std::wstring& title) {
     lines[0].uid = nextUid++;
 }
 
-// 导出前整理事件轨：Phira 的 RPE 解析按“连续不重叠的事件序列”读取，重叠事件会让它选错
-// （最典型的是编辑器自带的 0~9999 全曲垫底事件和后来的真实事件叠在一起，Phira 只看到垫底值）。
-// 这里把“全曲垫底事件”抽出来当默认值，其余事件按起始拍排序，把空档和尾部补成等值常量事件，
-// 保证每轨从 0 到 9999 拍连续、不重叠、按 startTime 递增，同时保留每条事件的缓动/贝塞尔/表达式。
+// 导出前整理事件轨：Phira 的 RPE 解析按“连续不重叠的事件序列”读取，重叠事件会让它选错。
+// 空轨保持为空（不写该事件字段）；有事件的轨按起始拍排序，把空档和尾部补成等值常量事件，
+// 只写到导出终点拍（谱面实际内容结束），保证每轨从 0 到终点连续、不重叠、按 startTime 递增，同时保留每条事件的缓动/贝塞尔/表达式。
 static Ev MakeConstEv(double a, double b, double v) {
     Ev e; e.start = a; e.end = b; e.s = v; e.e = v; e.easing = 1;
     return e;
@@ -136,10 +128,10 @@ static double EvalEvLinearForCut(const Ev& e, double t) {
     if (e.end <= e.start || fabs(e.e - e.s) < 1e-12) return (e.end <= e.start) ? e.e : e.s;
     return EvalEvCurveAtBeat(e, t);
 }
-static void NormalizeTrackForExport(const std::vector<Ev>& in, std::vector<Ev>& out) {
+static void NormalizeTrackForExport(const std::vector<Ev>& in, std::vector<Ev>& out, double exportEndBeat) {
     out.clear();
-    const double kEnd = 9999.0;
-    if (in.empty()) { out.push_back(MakeConstEv(0.0, kEnd, 0.0)); return; }
+    if (in.empty() || exportEndBeat <= 0.0) return;   // 没有事件就不写任何事件（不造垫底）
+    double kEnd = exportEndBeat;
     // 与编辑器内部的取值规则一致：同一时刻按加入顺序后加入的优先；任意时刻取“起始拍 <= 该时刻”的最后一个事件。
     std::vector<Ev> ev;
     for (size_t i = 0; i < in.size(); i++) {
@@ -340,7 +332,83 @@ static Json NoteToJson(const Note& n) {
     return o;
 }
 
+// 导出终点拍：取谱面真正内容（所有事件 + 音符）的最后结束拍；空谱面为 0（不写事件）。
+// Phira 标准并不要求固定终点；每条事件轨只写到实际内容结束即可。
+static double ExportEndBeat(const Chart& c) {
+    double end = 0.0;
+    for (size_t li = 0; li < c.lines.size(); li++) {
+        const Line& L = c.lines[li];
+        for (size_t k = 0; k < L.layers.size(); k++) {
+            for (int t = 0; t < TR_COUNT; t++) {
+                for (size_t j = 0; j < L.layers[k].tr[t].size(); j++) {
+                    const Ev& ev = L.layers[k].tr[t][j];
+                    if (ev.end > end) end = ev.end;
+                }
+            }
+        }
+        for (size_t j = 0; j < L.notes.size(); j++) {
+            double e = (L.notes[j].type == 2) ? L.notes[j].end : L.notes[j].start;
+            if (e > end) end = e;
+        }
+    }
+    return end;
+}
+
+static Json BlockPoint(double x, double y) {
+    Json p = Json::Obj();
+    p.Set(L"x", Json::Num(x));
+    p.Set(L"y", Json::Num(y));
+    return p;
+}
+
+static Json BlockAreaToJson(const BlockArea& a) {
+    Json o = Json::Obj();
+    o.Set(L"topRightPercentage", BlockPoint(a.x2, a.y2));
+    o.Set(L"bottomLeftPercentage", BlockPoint(a.x1, a.y1));
+    o.Set(L"appearTime", Json::Num(a.appearTime));
+    o.Set(L"enableTime", Json::Num(a.enableTime));
+    o.Set(L"disableTime", Json::Num(a.disableTime));
+    o.Set(L"disappearTime", Json::Num(a.disappearTime));
+    o.Set(L"isSubtract", a.isSubtract ? Json::Bool(true) : Json::Bool(false));
+    Json rots = Json::Arr();
+    for (size_t i = 0; i < a.rotateEvents.size(); i++) {
+        const BlockRotEv& e = a.rotateEvents[i];
+        Json j = Json::Obj();
+        j.Set(L"anchor", BlockPoint(e.ax, e.ay));
+        j.Set(L"time", Json::Num(e.time));
+        j.Set(L"easeType", Json::Int(e.ease));
+        j.Set(L"rotation", Json::Num(e.rot));
+        rots.Push(j);
+    }
+    o.Set(L"rotateEvents", rots);
+    Json moves = Json::Arr();
+    for (size_t i = 0; i < a.moveEvents.size(); i++) {
+        const BlockMoveEv& e = a.moveEvents[i];
+        Json j = Json::Obj();
+        j.Set(L"endPosition", BlockPoint(e.x, e.y));
+        j.Set(L"time", Json::Num(e.time));
+        j.Set(L"easeTypeX", Json::Int(e.easeX));
+        j.Set(L"easeTypeY", Json::Int(e.easeY));
+        moves.Push(j);
+    }
+    o.Set(L"moveEvents", moves);
+    Json scales = Json::Arr();
+    for (size_t i = 0; i < a.scaleEvents.size(); i++) {
+        const BlockScaleEv& e = a.scaleEvents[i];
+        Json j = Json::Obj();
+        j.Set(L"anchor", BlockPoint(e.ax, e.ay));
+        j.Set(L"time", Json::Num(e.time));
+        j.Set(L"easeTypeX", Json::Int(e.easeX));
+        j.Set(L"easeTypeY", Json::Int(e.easeY));
+        j.Set(L"scale", BlockPoint(e.sx, e.sy));
+        scales.Push(j);
+    }
+    o.Set(L"scaleEvents", scales);
+    return o;
+}
+
 Json ChartToJson(const Chart& c, double fitTolPct) {
+    const double exportEnd = ExportEndBeat(c);
     Json root = Json::Obj();
     Json meta = Json::Obj();
     meta.Set(L"RPEVersion", Json::Int(c.rpeVersion));
@@ -383,7 +451,8 @@ Json ChartToJson(const Chart& c, double fitTolPct) {
             for (int t = 0; t < TR_COUNT; t++) {
                 Json arr = Json::Arr();
                 std::vector<Ev> tmp;
-                NormalizeTrackForExport(ly.tr[t], tmp);
+                NormalizeTrackForExport(ly.tr[t], tmp, exportEnd);
+                if (tmp.empty()) continue;   // 该轨没有事件：按 Phira 标准省略这个字段
                 std::vector<Ev> baked;
                 for (size_t i = 0; i < tmp.size(); i++) BakeEventToStandard(tmp[i], t, fitTolPct, baked);
                 for (size_t i = 0; i < baked.size(); i++) arr.Push(EvToJson(baked[i], t));
@@ -391,7 +460,9 @@ Json ChartToJson(const Chart& c, double fitTolPct) {
             }
             layers.Push(lj);
         }
-        lo.Set(L"eventLayers", layers);
+        // 末尾的空事件层去掉；若所有层都空（空谱面），按标准连 eventLayers 字段也不写
+        while (!layers.arr.empty() && layers.arr.back().obj.empty()) layers.arr.pop_back();
+        if (!layers.arr.empty()) lo.Set(L"eventLayers", layers);
         lo.Set(L"extended", Json::Obj());
         lo.Set(L"father", Json::Int(L.father));
         lo.Set(L"isCover", Json::Int(L.isCover ? 1 : 0));
@@ -409,6 +480,11 @@ Json ChartToJson(const Chart& c, double fitTolPct) {
         jl.Push(lo);
     }
     root.Set(L"judgeLineList", jl);
+    if (!c.blocks.empty()) {
+        Json ba = Json::Arr();
+        for (size_t i = 0; i < c.blocks.size(); i++) ba.Push(BlockAreaToJson(c.blocks[i]));
+        root.Set(L"blockAreaList", ba);
+    }
     return root;
 }
 
@@ -538,6 +614,8 @@ static void LegacyLinearEvents(const Json* arr, int track, int fv,
     }
 }
 
+static void ParseBlockAreas(const Json* arr, Chart& c);
+
 static bool ChartFromLegacyJson(const Json& root, Chart& c) {
     const Json* jl = root.Get(L"judgeLineList");
     int fv = IntOf(root.Get(L"formatVersion"), 3);
@@ -629,9 +707,148 @@ static bool ChartFromLegacyJson(const Json& root, Chart& c) {
         nc.lines.push_back(nc.MakeLine(L"主判定线"));
         nc.lines[0].uid = nc.nextUid++;
     }
-    nc.curLine = 0; nc.curLayer = 0;
+    ParseBlockAreas(root.Get(L"blockAreaList"), nc);
+    nc.curLine = 0; nc.curLayer = 0; nc.curBlock = 0;
     c = nc;
     return true;
+}
+
+// 导入旧谱时清理“垫底事件”：一些 RPE/PEr 旧谱把事件轨收尾写成 [x, 9999 拍]（或默认值 [0,9999]）。
+// 9999 拍不是谱面内容：整段默认常量直接删，非恒定的全曲事件裁到实际内容结束，恒定的尾部保持段删掉
+// （求值规则本来就是“越过事件结束后保持终值”，不需要额外的保持段）。
+static void StripPadEvents(Chart& nc) {
+    const double kPadEnd = 9999.0;
+    double contentEnd = 0.0;
+    for (size_t li = 0; li < nc.lines.size(); li++) {
+        const Line& L = nc.lines[li];
+        for (size_t k = 0; k < L.layers.size(); k++) {
+            for (int t = 0; t < TR_COUNT; t++) {
+                for (size_t j = 0; j < L.layers[k].tr[t].size(); j++) {
+                    const Ev& ev = L.layers[k].tr[t][j];
+                    if (fabs(ev.end - kPadEnd) < 0.01) continue;
+                    if (ev.end > contentEnd) contentEnd = ev.end;
+                }
+            }
+        }
+        for (size_t j = 0; j < L.notes.size(); j++) {
+            double e = (L.notes[j].type == 2) ? L.notes[j].end : L.notes[j].start;
+            if (e > contentEnd) contentEnd = e;
+        }
+    }
+    for (size_t li = 0; li < nc.lines.size(); li++) {
+        Line& L = nc.lines[li];
+        for (size_t k = 0; k < L.layers.size(); k++) {
+            for (int t = 0; t < TR_COUNT; t++) {
+                std::vector<Ev>& v = L.layers[k].tr[t];
+                std::vector<Ev> keep;
+                double defV = (t == TR_ALPHA) ? 255.0 : (t == TR_SPEED ? 10.0 : 0.0);
+                for (size_t j = 0; j < v.size(); j++) {
+                    Ev ev = v[j];
+                    if (fabs(ev.end - kPadEnd) < 0.01) {
+                        bool constant = fabs(ev.e - ev.s) < 1e-9;
+                        if (ev.start <= 1e-6) {
+                            if (constant && fabs(ev.s - defV) < 1e-9) continue;   // 默认整段垫底
+                            ev.end = contentEnd;
+                            if (ev.end > ev.start + 1e-9) keep.push_back(ev);
+                        } else {
+                            if (constant) continue;                                  // 尾部保持段
+                            ev.end = contentEnd;
+                            if (ev.end > ev.start + 1e-9) keep.push_back(ev);
+                        }
+                    } else {
+                        keep.push_back(ev);
+                    }
+                }
+                v.swap(keep);
+            }
+        }
+    }
+}
+
+static void ParseBlockAreas(const Json* arr, Chart& c) {
+    c.blocks.clear();
+    if (!arr || arr->type != Json::ARR) return;
+    for (size_t i = 0; i < arr->arr.size(); i++) {
+        const Json& o = arr->arr[i];
+        if (o.type != Json::OBJ) continue;
+        BlockArea a;
+        const Json* tr = o.Get(L"topRightPercentage");
+        const Json* bl = o.Get(L"bottomLeftPercentage");
+        if (tr && tr->type == Json::OBJ) {
+            a.x2 = NumOf(tr->Get(L"x"), 0.65);
+            a.y2 = NumOf(tr->Get(L"y"), 0.65);
+        }
+        if (bl && bl->type == Json::OBJ) {
+            a.x1 = NumOf(bl->Get(L"x"), 0.35);
+            a.y1 = NumOf(bl->Get(L"y"), 0.35);
+        }
+        a.appearTime = NumOf(o.Get(L"appearTime"), 0.0);
+        a.enableTime = NumOf(o.Get(L"enableTime"), 0.0);
+        a.disableTime = NumOf(o.Get(L"disableTime"), 1e9);
+        a.disappearTime = NumOf(o.Get(L"disappearTime"), 1e9);
+        const Json* sub = o.Get(L"isSubtract");
+        a.isSubtract = sub && sub->type == Json::BOOL ? sub->b : (sub && sub->type == Json::NUM ? sub->num != 0 : false);
+        if (const Json* ra = o.Get(L"rotateEvents")) {
+            for (size_t k = 0; ra->type == Json::ARR && k < ra->arr.size(); k++) {
+                const Json& e = ra->arr[k];
+                if (e.type != Json::OBJ) continue;
+                BlockRotEv ev;
+                const Json* an = e.Get(L"anchor");
+                if (an && an->type == Json::OBJ) {
+                    ev.ax = NumOf(an->Get(L"x"), 0.5);
+                    ev.ay = NumOf(an->Get(L"y"), 0.5);
+                }
+                ev.time = NumOf(e.Get(L"time"), 0.0);
+                ev.ease = IntOf(e.Get(L"easeType"), 0);
+                ev.rot = NumOf(e.Get(L"rotation"), 0.0);
+                a.rotateEvents.push_back(ev);
+            }
+            std::stable_sort(a.rotateEvents.begin(), a.rotateEvents.end(),
+                [](const BlockRotEv& x, const BlockRotEv& y) { return x.time < y.time; });
+        }
+        if (const Json* ma = o.Get(L"moveEvents")) {
+            for (size_t k = 0; ma->type == Json::ARR && k < ma->arr.size(); k++) {
+                const Json& e = ma->arr[k];
+                if (e.type != Json::OBJ) continue;
+                BlockMoveEv ev;
+                ev.time = NumOf(e.Get(L"time"), 0.0);
+                const Json* ep = e.Get(L"endPosition");
+                if (ep && ep->type == Json::OBJ) {
+                    ev.x = NumOf(ep->Get(L"x"), 0.5);
+                    ev.y = NumOf(ep->Get(L"y"), 0.5);
+                }
+                ev.easeX = IntOf(e.Get(L"easeTypeX"), 0);
+                ev.easeY = IntOf(e.Get(L"easeTypeY"), 0);
+                a.moveEvents.push_back(ev);
+            }
+            std::stable_sort(a.moveEvents.begin(), a.moveEvents.end(),
+                [](const BlockMoveEv& x, const BlockMoveEv& y) { return x.time < y.time; });
+        }
+        if (const Json* sa = o.Get(L"scaleEvents")) {
+            for (size_t k = 0; sa->type == Json::ARR && k < sa->arr.size(); k++) {
+                const Json& e = sa->arr[k];
+                if (e.type != Json::OBJ) continue;
+                BlockScaleEv ev;
+                const Json* an = e.Get(L"anchor");
+                if (an && an->type == Json::OBJ) {
+                    ev.ax = NumOf(an->Get(L"x"), 0.5);
+                    ev.ay = NumOf(an->Get(L"y"), 0.5);
+                }
+                ev.time = NumOf(e.Get(L"time"), 0.0);
+                ev.easeX = IntOf(e.Get(L"easeTypeX"), 0);
+                ev.easeY = IntOf(e.Get(L"easeTypeY"), 0);
+                const Json* sc = e.Get(L"scale");
+                if (sc && sc->type == Json::OBJ) {
+                    ev.sx = NumOf(sc->Get(L"x"), 1.0);
+                    ev.sy = NumOf(sc->Get(L"y"), 1.0);
+                }
+                a.scaleEvents.push_back(ev);
+            }
+            std::stable_sort(a.scaleEvents.begin(), a.scaleEvents.end(),
+                [](const BlockScaleEv& x, const BlockScaleEv& y) { return x.time < y.time; });
+        }
+        c.blocks.push_back(a);
+    }
 }
 
 bool ChartFromJson(const Json& root, Chart& c, std::wstring* err) {
@@ -752,7 +969,9 @@ bool ChartFromJson(const Json& root, Chart& c, std::wstring* err) {
         nc.lines.push_back(nc.MakeLine(L"主判定线"));
         nc.lines[0].uid = nc.nextUid++;
     }
-    nc.curLine = 0; nc.curLayer = 0;
+    StripPadEvents(nc);
+    ParseBlockAreas(root.Get(L"blockAreaList"), nc);
+    nc.curLine = 0; nc.curLayer = 0; nc.curBlock = 0;
     c = nc;
     return true;
 }

@@ -8,12 +8,14 @@ App g;
 bool g_litePaint = false;
 static void FpRecomputeAll();
 void SetFpBaseline();
+void CloseNoiseWindow();
+static void NoiseEditorSyncIfStale();
 
 App::App()
-    : hwnd(nullptr), W(1366), H(740), chartRev(1), ccRev(0), dirty(false),
+    : hwnd(nullptr), W(1366), H(740), keyWnd(nullptr), keyList(nullptr), kfBusy(false), kfProgress(0.0f), kfWantedList(false), kfDirtyF0(-1), kfDirtyF1(-1), workPage(0), aarWnd(nullptr), aarMod(nullptr), aarCreate(nullptr), aarLaunchFailed(false), chartRev(1), ccRev(0), dirty(false), busy(false),
       fpA(0), fpB(0), baseFpA(0), baseFpB(0), audioFpA(0), audioFpB(0),
       baseAudioFpA(0), baseAudioFpB(0), srcAudioFpA(0), srcAudioFpB(0), lastAddType(1),
-      loading(false), loadProgress(0), playing(false), playSpeed(1.0), hitVolume(1.0), fitTolPct(0.5), follow(true), playTime(0), lastHitAudio(0),
+      loading(false), loadProgress(0), playing(false), playSpeed(1.0), hitVolume(1.0), fitTolPct(0.5), follow(true), playTime(0), lastHitAudio(0), silentStartTick(0), silentStartPos(0),
       frame(0), viewStart(0), pxPerSec(100.0), snapOn(false),
       selKind(0), selLine(0), selLayer(0), selTrack(0), selEvIdx(-1), selNoteIdx(-1),
       activeBox(0), dragFieldIdx(-1),
@@ -21,7 +23,8 @@ App::App()
       modalInt(0), editingNote(false), editingEv(false),
       helpLineH(21), helpScroll(0), helpMaxScroll(0), dragHelpScroll(false), dragHelpGrab(0), dragHelpTravel(0), dragHelpMax(0),
       tlRowH(22),
-      hoverBtn(0), hoverSince(0), tipVisible(false), dragMode(0), dragMoved(0), dragPushedUndo(false), dragViewStart0(0),
+      lineListScroll(0.0), lineListScrollTarget(0.0), lineListCurLine(-1),
+      hoverBtn(0), hoverSince(0), tipVisible(false), kfTipFrame(-1), dragMode(0), dragMoved(0), dragPushedUndo(false), dragViewStart0(0),
       dragStartFrame(0), dragOrigVal(0), dragOrigVal2(0), dragEvIdx(-1), dragBoxSel(false),
       previewScale(1.0), ivX(0), ivY(0), ivW(0), ivH(0),
       noticeUntil(0), bpmDelPending(-1) {
@@ -177,11 +180,35 @@ static Fp128 FpOfLineFull(const Line& L) {
     for (size_t i = 0; i < L.notes.size(); i++) { Fp128 e = FpOfNote(L, L.notes[i]); f.a += e.a; f.b += e.b; }
     return f;
 }
+static Fp128 FpOfBlock(const BlockArea& a) {
+    FpBuild h(0x424C4B41ULL); // BLKA
+    h.D(a.x1, kFpVal); h.D(a.y1, kFpVal); h.D(a.x2, kFpVal); h.D(a.y2, kFpVal);
+    h.D(a.appearTime, 1e6); h.D(a.enableTime, 1e6); h.D(a.disableTime, 1e6); h.D(a.disappearTime, 1e6);
+    h.I(a.isSubtract ? 1 : 0);
+    h.I((long long)a.moveEvents.size());
+    for (size_t i = 0; i < a.moveEvents.size(); i++) {
+        h.D(a.moveEvents[i].time, 1e6); h.D(a.moveEvents[i].x, kFpVal); h.D(a.moveEvents[i].y, kFpVal);
+        h.I(a.moveEvents[i].easeX); h.I(a.moveEvents[i].easeY);
+    }
+    h.I((long long)a.scaleEvents.size());
+    for (size_t i = 0; i < a.scaleEvents.size(); i++) {
+        h.D(a.scaleEvents[i].time, 1e6); h.D(a.scaleEvents[i].ax, kFpVal); h.D(a.scaleEvents[i].ay, kFpVal);
+        h.D(a.scaleEvents[i].sx, kFpVal); h.D(a.scaleEvents[i].sy, kFpVal);
+        h.I(a.scaleEvents[i].easeX); h.I(a.scaleEvents[i].easeY);
+    }
+    h.I((long long)a.rotateEvents.size());
+    for (size_t i = 0; i < a.rotateEvents.size(); i++) {
+        h.D(a.rotateEvents[i].time, 1e6); h.D(a.rotateEvents[i].ax, kFpVal); h.D(a.rotateEvents[i].ay, kFpVal);
+        h.D(a.rotateEvents[i].rot, kFpVal); h.I(a.rotateEvents[i].ease);
+    }
+    return h.out();
+}
 static Fp128 FpCompute(const Chart& c) {
     Fp128 f = FpOfMeta(c);
     auto add = [&](const Fp128& x) { f.a += x.a; f.b += x.b; };
     for (size_t i = 0; i < c.bpms.size(); i++) add(FpOfBpm(c.bpms[i]));
     for (size_t li = 0; li < c.lines.size(); li++) add(FpOfLineFull(c.lines[li]));
+    for (size_t bi = 0; bi < c.blocks.size(); bi++) add(FpOfBlock(c.blocks[bi]));
     return f;
 }
 static inline void FpAdd(const Fp128& x) { g.fpA += x.a; g.fpB += x.b; }
@@ -205,10 +232,11 @@ static Fp128 FpOfAudioHeader(const AcAudio& a) {
     return h.out();
 }
 static Fp128 FpOfAudioSample(size_t idx, int16_t v) {
-    FpBuild h(0x41534D50ULL);   // ASMP
-    h.U((unsigned long long)idx);
-    h.I((long long)v);
-    return h.out();
+    // 轻量 128 位样本哈希（全曲响度调整时要跑上千万次，避免多层 FpBuild 混合造成卡顿）
+    unsigned long long x = ((unsigned long long)idx * 0x9E3779B97F4A7C15ULL)
+                         ^ ((unsigned long long)(unsigned short)v * 0xBF58476D1CE4E5B9ULL)
+                         ^ 0x41534D504C4D5031ULL;
+    return Fp128(FpMix64(x), FpMix64(x ^ 0xD1B54A32D192ED03ULL));
 }
 static Fp128 FpOfAudioCompute(const AcAudio& a) {
     Fp128 f = FpOfAudioHeader(a);
@@ -268,7 +296,176 @@ void AppInit(HWND hwnd) {
     g.lastDir = base;
 }
 
+// ---------------------------------------------------------------- 融合页面（音频分析器模块，进程内 DLL）
+typedef HWND (__cdecl *AarCreateFn)(HWND, int, int);
+typedef void (__cdecl *AarSetAudioFn)(const wchar_t*);
+static AarSetAudioFn g_aarSetAudio = nullptr;
+typedef void (__cdecl *AarSetKeyFramesFn)(const int*, const float*, const float*, int);
+static AarSetKeyFramesFn g_aarSetKeyFrames = nullptr;
+typedef void (__cdecl *AarSetKfStateFn)(const int*, const float*, const float*, int,
+                                        int, int, int, const unsigned long long*, const float*);
+static AarSetKfStateFn g_aarSetKfState = nullptr;
+typedef void (__cdecl *AarSetKfDirtyFn)(int);
+static AarSetKfDirtyFn g_aarSetKfDirty = nullptr;
+
+static std::wstring FindAarModule() {
+    std::wstring base = ExeDir();
+    std::wstring cand = base + L"\\audio_module.dll";
+    DWORD a = GetFileAttributesW(cand.c_str());
+    if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY)) return cand;
+    return std::wstring();
+}
+
+void CloseAarEmbedded() {
+    if (g.aarWnd && IsWindow(g.aarWnd)) DestroyWindow(g.aarWnd);   // 触发模块 WM_DESTROY，释放内部资源
+    g.aarWnd = nullptr;
+    if (g.aarMod) {
+        FreeLibrary(g.aarMod);
+        g.aarMod = nullptr;
+    }
+    g.aarCreate = nullptr;
+    g_aarSetKeyFrames = nullptr;
+    g_aarSetKfState = nullptr;
+    g_aarSetKfDirty = nullptr;
+    g_aarSetAudio = nullptr;
+}
+
+void EnsureAarEmbedded() {
+    RECT cr; GetClientRect(g.hwnd, &cr);
+    int w = cr.right - cr.left, h = cr.bottom - cr.top;
+    int statH = (g.rcStatus.top > 0 && g.rcStatus.top < h) ? (h - g.rcStatus.top) : 30;
+    int ah = h - statH;
+    if (ah < 120) ah = 120;
+    if (g.aarWnd && IsWindow(g.aarWnd)) {
+        MoveWindow(g.aarWnd, 0, 0, w, ah, TRUE);
+        ShowWindow(g.aarWnd, SW_SHOW);
+        return;
+    }
+    if (g.aarLaunchFailed) return;
+    std::wstring dll = FindAarModule();
+    if (dll.empty()) {
+        g.aarLaunchFailed = true;
+        MessageBoxW(g.hwnd, L"找不到音频分析模块 audio_module.dll。\n请确认它与 PhiraEditor.exe 位于同一目录。",
+                    L"音频分析器", MB_OK | MB_ICONERROR);
+        return;
+    }
+    HMODULE mod = LoadLibraryW(dll.c_str());
+    if (!mod) {
+        g.aarLaunchFailed = true;
+        MessageBoxW(g.hwnd, L"加载音频分析模块 audio_module.dll 失败。", L"音频分析器", MB_OK | MB_ICONERROR);
+        return;
+    }
+    void* fn = (void*)GetProcAddress(mod, "aar_module_create");
+    if (!fn) {
+        FreeLibrary(mod);
+        g.aarLaunchFailed = true;
+        MessageBoxW(g.hwnd, L"音频分析模块缺少入口函数 aar_module_create。", L"音频分析器", MB_OK | MB_ICONERROR);
+        return;
+    }
+    HWND child = ((AarCreateFn)fn)(g.hwnd, w, ah);
+    if (!child) {
+        FreeLibrary(mod);
+        g.aarLaunchFailed = true;
+        MessageBoxW(g.hwnd, L"创建音频分析模块窗口失败。", L"音频分析器", MB_OK | MB_ICONERROR);
+        return;
+    }
+    g.aarMod = mod;
+    g.aarCreate = fn;
+    g_aarSetAudio = (AarSetAudioFn)(void*)GetProcAddress(mod, "aar_module_set_audio");
+    g_aarSetKeyFrames = (AarSetKeyFramesFn)(void*)GetProcAddress(mod, "aar_module_set_keyframes");
+    g_aarSetKfState = (AarSetKfStateFn)(void*)GetProcAddress(mod, "aar_module_set_kf_state");
+    g_aarSetKfDirty = (AarSetKfDirtyFn)(void*)GetProcAddress(mod, "aar_module_set_kf_dirty");
+    g.aarWnd = child;
+    MoveWindow(g.aarWnd, 0, 0, w, ah, TRUE);
+    ShowWindow(g.aarWnd, SW_SHOW);
+}
+
+
+// 把 PEr 当前谱面的音乐同步给内嵌音频分析器（首次打开分析器、或 PEr 换歌后调用）
+static void SyncAarAudio() {
+    if (!g.aarWnd || !IsWindow(g.aarWnd) || !g_aarSetAudio) return;
+    std::wstring path = g.doc.pathForLoad;
+    if (path.empty()) path = g.chart.musicPath;
+    if (!path.empty()) g_aarSetAudio(path.c_str());
+}
+
+// 把一份关键帧结果（含频谱基准）同步给内嵌 AAr；PEr 与 AAr 始终共用这同一份结果
+static void PushKeyFrameResultToAar(const std::vector<KeyFrameInfo>& events,
+                                    const std::vector<unsigned long long>& hash,
+                                    const std::vector<float>& prob,
+                                    int T, bool valid, bool dirty) {
+    if (!g.aarWnd || !IsWindow(g.aarWnd) || !g_aarSetKfState) {
+        // 兼容旧 DLL：没有新接口时退回旧接口（只同步列表显示）
+        if (valid && g.aarWnd && IsWindow(g.aarWnd) && g_aarSetKeyFrames) {
+            int n = (int)events.size();
+            std::vector<int> fr((size_t)n); std::vector<float> db((size_t)n), jp((size_t)n);
+            for (int i = 0; i < n; i++) {
+                fr[(size_t)i] = events[(size_t)i].frame;
+                db[(size_t)i] = events[(size_t)i].db;
+                jp[(size_t)i] = events[(size_t)i].jumpDb;
+            }
+            g_aarSetKeyFrames(n ? &fr[0] : nullptr, n ? &db[0] : nullptr,
+                              n ? &jp[0] : nullptr, n);
+        }
+        return;
+    }
+    int n = (int)events.size();
+    std::vector<int> fr((size_t)n); std::vector<float> db((size_t)n), jp((size_t)n);
+    for (int i = 0; i < n; i++) {
+        fr[(size_t)i] = events[(size_t)i].frame;
+        db[(size_t)i] = events[(size_t)i].db;
+        jp[(size_t)i] = events[(size_t)i].jumpDb;
+    }
+    const unsigned long long* hp = (valid && T > 0 && (int)hash.size() == T) ? &hash[0] : nullptr;
+    const float* pp = (valid && T > 0 && (int)prob.size() == T) ? &prob[0] : nullptr;
+    g_aarSetKfState(n ? &fr[0] : nullptr, n ? &db[0] : nullptr, n ? &jp[0] : nullptr,
+                    n, valid ? 1 : 0, dirty ? 1 : 0, T, hp, pp);
+}
+
+static void NotifyAarKeyFramesDirty() {
+    if (g.aarWnd && IsWindow(g.aarWnd) && g_aarSetKfDirty) g_aarSetKfDirty(1);
+}
+
+// 把 PEr 当前缓存结果同步给内嵌 AAr（列表/显示共用同一份）
+static void PushKeyFramesToAar() {
+    if (!g.aarWnd || !IsWindow(g.aarWnd)) return;
+    if (!g.kfCache.valid) {
+        PushKeyFrameResultToAar(std::vector<KeyFrameInfo>(), std::vector<unsigned long long>(),
+                                std::vector<float>(), 0, false, false);
+        return;
+    }
+    PushKeyFrameResultToAar(g.kfCache.events, g.kfCache.hash, g.kfCache.prob,
+                            g.kfCache.T, true, g.kfSharedDirty);
+}
+void SwitchWorkPage(int page) {
+    if (page != 0 && page != 1) return;
+    if (page == 1) {
+        if (g.playing) TogglePlay();            // 切到分析器页面时停掉 PEr 试听，避免两路声音叠在一起
+        EnsureAarEmbedded();
+        if (!g.aarWnd) return;
+        g.workPage = 1;
+        SyncAarAudio();
+        PushKeyFramesToAar();
+        RECT cr; GetClientRect(g.hwnd, &cr);
+        int w = cr.right - cr.left, h = cr.bottom - cr.top;
+        int statH = (g.rcStatus.top > 0 && g.rcStatus.top < h) ? (h - g.rcStatus.top) : 30;
+        int ah = h - statH;
+        if (ah < 120) ah = 120;
+        MoveWindow(g.aarWnd, 0, 0, w, ah, TRUE);
+        ShowWindow(g.aarWnd, SW_SHOW);
+        SetFocus(g.aarWnd);
+    } else {
+        g.workPage = 0;
+        if (g.aarWnd && IsWindow(g.aarWnd)) ShowWindow(g.aarWnd, SW_HIDE);
+        SetFocus(g.hwnd);
+    }
+    Refresh();
+}
 void AppDestroy() {
+    StopKeyFrameJob();
+    g.kfBusy = false;
+    CloseNoiseWindow();
+    CloseAarEmbedded();
     g.loader.Join();
     g.player.Close();
     g.hitSnd.StopAll();
@@ -281,6 +478,7 @@ void Refresh() {
     g_litePaint = false;
     LayoutAll();
     if (g.hwnd) InvalidateRect(g.hwnd, nullptr, FALSE);
+    NoiseEditorSyncIfStale();
 }
 
 void Notice(const std::wstring& s, ULONGLONG ms) {
@@ -325,6 +523,26 @@ void PushUndo(const std::wstring& label) {
     g.redoStack.clear();
 }
 
+// 低延迟打击音：把每个非假音符换算成音频命中时间，交给播放器直接混入输出 PCM
+static void BuildPreviewHits() {
+    EnsureCompiled();
+    std::vector<PlayerHitEvent> ev;
+    for (size_t li = 0; li < g.chart.lines.size(); li++) {
+        const Line& L = g.chart.lines[li];
+        double factor = L.bpmFactor > 0.01 ? L.bpmFactor : 1.0;
+        for (size_t k = 0; k < L.notes.size(); k++) {
+            const Note& n = L.notes[k];
+            if (n.isFake) continue;
+            PlayerHitEvent e;
+            e.srcSec = AudioOfChartSec(g.cc.tempo.Sec(n.start, factor));
+            e.kind = (n.type == 3) ? HS_FLICK : ((n.type == 4) ? HS_DRAG : HS_CLICK);
+            e.gain = (float)g.hitVolume;
+            ev.push_back(e);
+        }
+    }
+    g.player.SetHits(ev);
+}
+
 // v19：改响度 / 撤销重做后按当前 PCM 重新打开播放器（若原本在播放，从原位置继续）
 static void RebuildPlayerForAudio() {
     if (!g.doc.hasAudio || !g.doc.audio.pcm) return;
@@ -335,9 +553,12 @@ static void RebuildPlayerForAudio() {
     int st = g.doc.audio.channels;
     bool ok = g.player.Open(g.doc.audio.pcm, (size_t)g.doc.audio.frameCount * (size_t)st,
                             g.doc.audio.sampleRate, st);
-    if (was && ok && g.player.PlayFrom(t, g.playSpeed)) {
-        g.playing = true; g.playTime = t; g.lastHitAudio = t;
-        g.effectsSince = ChartSecOfAudio(t) - 0.001;
+    if (was && ok) {
+        BuildPreviewHits();
+        if (g.player.PlayFrom(t, g.playSpeed)) {
+            g.playing = true; g.playTime = t; g.lastHitAudio = t;
+            g.effectsSince = ChartSecOfAudio(t) - 0.001;
+        }
     } else if (!was) {
         g.effectsSince = 1e18;
     }
@@ -351,6 +572,12 @@ static void RestoreAudioSegment(const UndoEntry& e) {
         memcpy(g.doc.audio.pcm + e.aStart, &e.aSamples[0], (e.aEnd - e.aStart) * sizeof(int16_t));
     g.audioFpA = e.audioFpA; g.audioFpB = e.audioFpB;
     RebuildPlayerForAudio();
+    if (e.aEnd > e.aStart && g.doc.audio.sampleRate > 0 && g.doc.audio.channels > 0) {
+        double secPerSample = 1.0 / ((double)g.doc.audio.sampleRate * (double)g.doc.audio.channels);
+        int f0 = (int)floor((double)e.aStart * secPerSample * 1000.0);
+        int f1 = (int)ceil((double)e.aEnd * secPerSample * 1000.0) + 1;
+        OnAudioPcmRangeChanged(f0, f1);
+    }
 }
 // 撤销/重做前，把“当前状态”的音频片段也存进反向栈的那个条目里
 static void CaptureAudioSegment(UndoEntry& cur, const UndoEntry& e) {
@@ -450,7 +677,6 @@ double ChartEndAudio() {
             for (int t = 0; t < TR_COUNT; t++) {
                 for (size_t j = 0; j < L.layers[k].tr[t].size(); j++) {
                     const Ev& ev = L.layers[k].tr[t][j];
-                    if (ev.start <= 1e-6 && fabs(ev.end - kBaseEndBeat) < 0.01) continue;
                     double e = g.cc.tempo.Sec(ev.end, f);
                     if (e > endSec) endSec = e;
                 }
@@ -464,12 +690,19 @@ double ChartEndAudio() {
     return AudioOfChartSec(endSec);
 }
 
-// 谱面时间轴 = 所选音频 [0, 时长]；没有音频时只按已有谱面内容回退（空谱面为 0）
+// 预览结束点：有音频时 = 音频结尾；没导入音频时 = 最后一个事件或最后一个音符（Hold 取尾帧）的最大帧，
+// 不加额外的尾部时间（空谱面为 0）。
+double PreviewEndAudio() {
+    if (g.doc.hasAudio && !g.loading) return AudioDuration();
+    double ce = ChartEndAudio();
+    return ce > 0.0 ? ce : 0.0;
+}
+
+// 谱面时间轴：有音频时为音频 [0, 时长]；没音频时到最后一个事件 / 音符结束为止
 double TotalDuration() {
     if (g.doc.hasAudio && !g.loading) return AudioDuration();
     double ce = ChartEndAudio();
-    if (ce > 0.05) return ce + 0.05;
-    return 0.0;
+    return ce > 0.0 ? ce : 0.0;
 }
 
 int MaxFrame() {
@@ -1224,19 +1457,28 @@ void StopPlayback() {
 }
 
 void TogglePlay() {
-    if (!g.doc.hasAudio || g.loading) { Notice(L"请先导入音频"); return; }
+    if (g.loading) return;
     if (g.playing) { StopPlayback(); return; }
-    double dur = AudioDuration();
+    double dur = PreviewEndAudio();
     double t = AudioSecOfFrame(g.frame);
     if (t >= dur - 0.02) { t = 0; g.frame = 0; SyncFrameText(); }
-    if (g.player.PlayFrom(t, g.playSpeed)) {
-        g.playing = true;
-        g.playTime = t;
-        g.lastHitAudio = t;
-        g.effectsSince = ChartSecOfAudio(t) - 0.001;
-        Refresh();
+    g.playTime = t;
+    g.lastHitAudio = t;
+    g.effectsSince = ChartSecOfAudio(t) - 0.001;
+    if (g.doc.hasAudio) {
+        BuildPreviewHits();
+        if (g.player.PlayFrom(t, g.playSpeed)) {
+            g.playing = true;
+            Refresh();
+        } else {
+            Notice(L"播放失败：无法打开音频输出设备", 4000);
+        }
     } else {
-        Notice(L"播放失败：无法打开音频输出设备", 4000);
+        g.silentStartPos = t;
+        g.silentStartTick = GetTickCount64();
+        g.playing = true;
+        Notice(L"静音预览：播放到最后一个事件或音符（取最大帧）为止", 2600);
+        Refresh();
     }
 }
 
@@ -1247,10 +1489,11 @@ void SeekFrame(int f, bool keepPlaying) {
     SyncFrameText();
     g.lastHitAudio = AudioSecOfFrame(f);
     if (keepPlaying && g.playing) {
-        double t = AudioSecOfFrame(f), dur = AudioDuration();
+        double t = AudioSecOfFrame(f), dur = PreviewEndAudio();
         if (t >= dur - 0.02) StopPlayback();
         else {
-            g.player.PlayFrom(t, g.playSpeed);
+            if (g.doc.hasAudio) { BuildPreviewHits(); g.player.PlayFrom(t, g.playSpeed); }
+            else { g.silentStartPos = t; g.silentStartTick = GetTickCount64(); }
             g.playTime = t;
             g.effectsSince = ChartSecOfAudio(t) - 0.001;
         }
@@ -1267,7 +1510,10 @@ void SetPlaySpeed(double s) {
     if (s == g.playSpeed) { g.speedText = WFormat(L"%.2f", g.playSpeed); return; }
     g.playSpeed = s;
     g.speedText = WFormat(L"%.2f", g.playSpeed);
-    if (g.playing && g.doc.hasAudio) { g.player.PlayFrom(g.playTime, g.playSpeed); g.lastHitAudio = g.playTime; g.effectsSince = ChartSecOfAudio(g.playTime) - 0.001; }
+    if (g.playing) {
+        if (g.doc.hasAudio) { BuildPreviewHits(); g.player.PlayFrom(g.playTime, g.playSpeed); g.lastHitAudio = g.playTime; g.effectsSince = ChartSecOfAudio(g.playTime) - 0.001; }
+        else { g.silentStartPos = g.playTime; g.silentStartTick = GetTickCount64(); }
+    }
     Notice(WFormat(L"播放倍速 %.2f×", g.playSpeed), 1200);
     Refresh();
 }
@@ -1364,11 +1610,24 @@ static void PreviewBgFromPath(const std::wstring& path) {
 }
 
 // ---------------------------------------------------------------- 文件命令
+static void ClearKeyFrameState() {
+    StopKeyFrameJob();
+    g.kfBusy = false;
+    g.kfProgress = 0.0f;
+    g.kfWantedList = false;
+    g.kfCache.Clear();
+    g.keyFrames.clear();
+    g.kfSharedDirty = false;
+    g.kfPErAudioDirty = false;
+    PushKeyFramesToAar();
+    g.kfDirtyF0 = g.kfDirtyF1 = -1;
+}
 static bool StartAudioLoad(const std::wstring& path) {
     g.loader.Join();
     g.player.Close();
     g.hitSnd.StopAll();
     if (g.doc.hasAudio) { ac_free_audio(&g.doc.audio); g.doc.hasAudio = false; }
+    ClearKeyFrameState();   // 换了音频：关键帧需要重新分析
     g.doc.fileName.clear(); g.doc.pathForLoad.clear();
     ResetAudioFp();
     g.loading = true;
@@ -1408,6 +1667,7 @@ void CmdNewChart() {
     g.player.Close();
     g.hitSnd.StopAll();
     if (g.doc.hasAudio) { ac_free_audio(&g.doc.audio); g.doc.hasAudio = false; }
+    ClearKeyFrameState();
     g.doc.fileName.clear(); g.doc.pathForLoad.clear();
     ResetAudioFp();
     BgUnload();
@@ -1482,10 +1742,12 @@ std::string JsonTextOfChart() {
 
 // v19：改变某帧 / 某段 / 全曲响度（按 dB 线性增益，16 位 PCM 饱和截断到 [-32768, 32767]）
 static int16_t ScaleSampleByGain(int16_t s, double gain) {
+    if (s == 0 || gain == 0.0) return 0;
     double v = (double)s * gain;
+    if (!(v == v)) return s > 0 ? 32767 : -32768;   // 极端增益导致 NaN 时按正负号饱和
     if (v > 32767.0) v = 32767.0;
     else if (v < -32768.0) v = -32768.0;
-    int r = (int)floor(v + 0.5);
+    long long r = (long long)floor(v + 0.5);
     if (r > 32767) r = 32767;
     if (r < -32768) r = -32768;
     return (int16_t)r;
@@ -1510,16 +1772,20 @@ static bool SampleRangeForFrames(int f0, int f1, size_t* s0, size_t* s1) {
 // 先压入带音频片段的撤销条目（chart 与谱面指纹不变，只额外保存这段 PCM 旧值），再应用增益
 static bool ApplyLoudnessDelta(int f0, int f1, double db, const std::wstring& label) {
     if (!g.doc.hasAudio || !g.doc.audio.pcm || g.loading) { Notice(L"请先导入音频"); return false; }
+    if (!std::isfinite(db)) { Notice(L"响度变化不是有效数字"); return false; }
     if (fabs(db) < 1e-9) { Notice(L"响度变化为 0 dB，没有修改"); return false; }
     size_t s0 = 0, s1 = 0;
     if (!SampleRangeForFrames(f0, f1, &s0, &s1)) { Notice(L"帧范围不在音频内，没有修改"); return false; }
-    double gain = pow(10.0, db / 20.0);
+    double gain = pow(10.0, db / 20.0);   // 不限制 dB 范围；超出 16 位 PCM 的样本饱和截断
     int16_t* pcm = g.doc.audio.pcm;
+    g.busy = true;
+    g.busyText = L"正在调整音频响度… 0%";
+    if (g.hwnd) UpdateWindow(g.hwnd);
     bool changed = false;
     for (size_t i = s0; i < s1; i++) {
         if (ScaleSampleByGain(pcm[i], gain) != pcm[i]) { changed = true; break; }
     }
-    if (!changed) { Notice(L"该范围内的样本没有变化（0 dB 或已到 16 位削波上限）"); return false; }
+    if (!changed) { g.busy = false; Notice(L"该范围内的样本没有变化（0 dB、全为静音或已到 16 位削波上限）", 3200); return false; }
     UndoEntry e;
     e.chart = g.chart;
     e.fpA = g.fpA; e.fpB = g.fpB;
@@ -1531,6 +1797,8 @@ static bool ApplyLoudnessDelta(int f0, int f1, double db, const std::wstring& la
     g.undoStack.push_back(std::move(e));
     if (g.undoStack.size() > 100) g.undoStack.erase(g.undoStack.begin());
     g.redoStack.clear();
+    size_t total = (s1 > s0) ? (s1 - s0) : 1;
+    size_t nextReport = 0;
     for (size_t i = s0; i < s1; i++) {
         int16_t old = pcm[i];
         int16_t nv = ScaleSampleByGain(old, gain);
@@ -1538,10 +1806,18 @@ static bool ApplyLoudnessDelta(int f0, int f1, double db, const std::wstring& la
         Fp128 h0 = FpOfAudioSample(i, old), h1 = FpOfAudioSample(i, nv);
         g.audioFpA += h1.a - h0.a; g.audioFpB += h1.b - h0.b;
         pcm[i] = nv;
+        if ((i - s0) >= nextReport) {
+            int pct = (int)((i - s0) * 100 / total);
+            g.busyText = WFormat(L"正在调整音频响度… %d%%", pct);
+            if (g.hwnd) UpdateWindow(g.hwnd);
+            nextReport = (i - s0) + 400000;
+        }
     }
+    g.busy = false;
     RebuildPlayerForAudio();
     SyncDirtyFromFp();
     UpdateTitle();
+    OnAudioPcmRangeChanged(f0, f1);   // 关键帧缓存只重算受影响的窗口（在后台进行）
     Refresh();
     return true;
 }
@@ -1837,6 +2113,7 @@ bool LoadChartFromJsonText(const std::string& utf8In, const std::wstring& srcNam
     if (!keepAudio && g.doc.hasAudio && !g.loading) {
         g.player.Close(); g.hitSnd.StopAll();
         ac_free_audio(&g.doc.audio); g.doc.hasAudio = false;
+        ClearKeyFrameState();
         g.doc.fileName.clear(); g.doc.pathForLoad.clear();
         ResetAudioFp();
     }
@@ -1882,7 +2159,24 @@ static int FindZipByExt(const zip::Reader& r, const char* exts[], int nExts, int
     return -1;
 }
 
+static void EndBusy() {
+    if (!g.busy) return;
+    g.busy = false;
+    if (g.hwnd) { InvalidateRect(g.hwnd, nullptr, FALSE); UpdateWindow(g.hwnd); }
+}
+static void BusySet(const wchar_t* text) {
+    g.busy = true;
+    g.busyText = text ? text : L"";
+    if (g.hwnd) { InvalidateRect(g.hwnd, nullptr, FALSE); UpdateWindow(g.hwnd); }
+}
+struct BusyScope {
+    BusyScope(const wchar_t* text) { BusySet(text); }
+    ~BusyScope() { EndBusy(); }
+    void Set(const wchar_t* text) { BusySet(text); }
+};
+
 static bool OpenPez(const std::wstring& path) {
+    BusyScope busy(L"正在打开谱面包（读取压缩包）…");
     std::vector<u8> bytes;
     if (!ReadFileBytes(path, bytes)) { Notice(L"无法读取文件：" + path, 4000); return false; }
     zip::Reader r;
@@ -1914,9 +2208,11 @@ static bool OpenPez(const std::wstring& path) {
         iChart = FindZipByExt(r, jsonExts, 1, iInfo);
     }
     if (iChart < 0) { Notice(L"压缩包里没有找到谱面 JSON 文件（chart.json 等）", 4000); return false; }
+    busy.Set(L"正在解压谱面 JSON…");
     std::vector<u8> cb;
     if (!r.Extract((size_t)iChart, cb)) { Notice(L"chart.json 解压失败", 4000); return false; }
     std::string chartText(cb.begin(), cb.end());
+    busy.Set(L"正在解析谱面（判定线/音符/事件/噪域）…");
     if (!LoadChartFromJsonText(chartText, path)) return false;
     if (!nm.empty()) g.chart.name = nm;
     if (!level.empty()) g.chart.level = level;
@@ -1930,6 +2226,7 @@ static bool OpenPez(const std::wstring& path) {
         iMusic = FindZipByExt(r, audioExts, 7);
     }
     if (iMusic >= 0) {
+        busy.Set(L"正在解压音频…");
         std::vector<u8> mb;
         if (r.Extract((size_t)iMusic, mb) && !mb.empty()) {
             std::wstring mname = FileNameOf(WFromU8(r.items[(size_t)iMusic].name));
@@ -1941,6 +2238,7 @@ static bool OpenPez(const std::wstring& path) {
         }
     }
     // v18：封面（illustration）与游玩背景（background）分别解压；旧包若无 background 字段则游玩背景沿用封面
+    busy.Set(L"正在加载曲绘与游玩背景…");
     BgUnload();
     g.chart.illustPath.clear(); g.chart.illustName = kDefaultPictureName;
     g.chart.bgPath.clear(); g.chart.bgName = kDefaultPictureName;
@@ -2014,6 +2312,7 @@ void OpenAnyPath(const std::wstring& path, bool createIfAudio) {
     }
     if (ext == L".pez" || ext == L".zip") { OpenPez(path); return; }
     if (ext == L".json") {
+        BusyScope busy(L"正在打开谱面 JSON…");
         std::vector<u8> bytes;
         if (!ReadFileBytes(path, bytes)) { Notice(L"无法读取文件", 4000); return; }
         std::string t(bytes.begin(), bytes.end());
@@ -2060,6 +2359,8 @@ void OnLoadDone() {
     g.effectsSince = 1e18;
     SyncFrameText();
     InitViewOnOpen();
+    if (g.showKeyFrames) EnsureKeyFrames();   // 勾选状态跨音频加载保留：新音频加载完成后重新分析
+    if (g.workPage == 1) SyncAarAudio();
     Refresh();
     std::wstring msg = WFormat(L"音频已加载：%s  时长 %.3fs（时间轴 = 音频 0 ~ 结尾，帧号 0 ~ %d）", g.doc.fileName.c_str(), AudioDuration(), MaxFrame());
     if (!ok) msg += L"  （播放设备不可用）";
@@ -2146,8 +2447,9 @@ void CmdCopyNotes() {
 }
 
 void CmdAddLayer() {
-    PushUndo(L"添加事件层");
     Line& L = g.chart.CurLine();
+    if (L.layers.size() >= 5) { Notice(L"Phira 标准最多 5 个事件层"); return; }
+    PushUndo(L"添加事件层");
     Fp128 oh = FpOfLineHead(L);
     L.layers.push_back(Layer());
     FpSub(oh); FpAdd(FpOfLineHead(L));
@@ -2529,6 +2831,29 @@ void BuildModalFields() {
             AddField(L"打击音效音量（% 0~200）", WFormat(L"%d", pct), BM_INT, false);
             break;
         }
+        case M_BLOCK: {
+            int nb = (int)g.chart.blocks.size();
+            int idx = 0;
+            if (nb > 0) {
+                int cb = g.chart.curBlock;
+                if (cb < 0) cb = 0;
+                if (cb >= nb) cb = nb - 1;
+                idx = cb + 1;
+            }
+            BlockArea a;
+            if (nb > 0 && idx >= 1) a = g.chart.blocks[(size_t)(idx - 1)];
+            AddField(L"噪域序号（0=新建，1..N=编辑）", WFormat(L"%d", idx), BM_INT, false);
+            AddField(L"左下 X（0~1 归一化）", FmtNum(a.x1), BM_DOT, true);
+            AddField(L"左下 Y（0~1 归一化）", FmtNum(a.y1), BM_DOT, true);
+            AddField(L"右上 X（0~1 归一化）", FmtNum(a.x2), BM_DOT, true);
+            AddField(L"右上 Y（0~1 归一化）", FmtNum(a.y2), BM_DOT, true);
+            AddField(L"出现时间 appearTime（秒）", FmtNum(a.appearTime), BM_DOT, true);
+            AddField(L"激活时间 enableTime（秒）", FmtNum(a.enableTime), BM_DOT, true);
+            AddField(L"停止时间 disableTime（秒）", FmtNum(a.disableTime), BM_DOT, true);
+            AddField(L"消失时间 disappearTime（秒）", FmtNum(a.disappearTime), BM_DOT, true);
+            AddField(L"反转噪域 isSubtract（0/1）", WFormat(L"%d", a.isSubtract ? 1 : 0), BM_INT, false);
+            break;
+        }
         case M_FIT: {
             AddField(L"拟合误差上限（进度 %）", FmtNum(g.fitTolPct), BM_DOT, false);
             break;
@@ -2754,6 +3079,969 @@ void CmdOpenEventDialog(bool edit, int track) {
 }
 
 void CmdOpenLineDialog() { if (g.activeBox) CommitBox(); OpenModal(M_LINE, WFormat(L"判定线属性 — %s", g.chart.CurLine().name.c_str())); }
+// ============================================================================
+//  噪域事件模块（独立窗口）：噪域列表 + 基础属性 + 移动/缩放/旋转事件列表
+//  像判定线事件一样：选中、新建、克隆、删除、逐条编辑、双击跳到时间，
+//  所有修改都进入主窗口的撤销/重做栈，并实时刷新预览与谱面脏状态。
+// ============================================================================
+namespace {
+enum {
+    NUI_BLOCK_LIST = 2101, NUI_BLOCK_NEW, NUI_BLOCK_DUP, NUI_BLOCK_DEL,
+    NUI_BLOCK_JAPPEAR, NUI_BLOCK_JENABLE, NUI_BLOCK_JDISABLE, NUI_BLOCK_JDISAPPEAR,
+    NUI_BLOCK_SETAPPEAR, NUI_BLOCK_SETENABLE, NUI_BLOCK_SETDISABLE, NUI_BLOCK_SETDISAPPEAR,
+    NUI_BLOCK_CHK, NUI_BLOCK_APPLY,
+    NUI_BASE_EDIT0 = 2140,
+    NUI_EV_BASE = 2200,
+    NUI_EV_STRIDE = 24
+};
+static const int kNuiBlockApply = NUI_BLOCK_APPLY;
+}
+
+struct NoiseUIState {
+    HWND wnd;
+    HWND blkList;
+    HWND edBase[8];
+    HWND btnSub;
+    HWND evList[3];
+    HWND evEd[3][7];
+    int evSel[3];
+    HFONT font;
+    HFONT fontB;
+    HBRUSH brBg, brEdit, brList;
+    bool subOn;
+    bool loading;
+    unsigned syncedRev;
+    NoiseUIState() : wnd(nullptr), blkList(nullptr), btnSub(nullptr), font(nullptr), fontB(nullptr),
+                     brBg(nullptr), brEdit(nullptr), brList(nullptr), subOn(false), loading(false), syncedRev(0) {
+        for (int i = 0; i < 8; i++) edBase[i] = nullptr;
+        for (int t = 0; t < 3; t++) {
+            evList[t] = nullptr;
+            evSel[t] = -1;
+            for (int j = 0; j < 7; j++) evEd[t][j] = nullptr;
+        }
+    }
+};
+static NoiseUIState nu;
+static bool nuSkipSync = false;
+
+static const wchar_t* kNoiseBaseLabels[8] = {
+    L"左下 X", L"左下 Y", L"右上 X", L"右上 Y",
+    L"出现(s)", L"激活(s)", L"停止(s)", L"消失(s)"
+};
+static const wchar_t* kNoiseEvNames[3] = { L"移动事件 moveEvents", L"缩放事件 scaleEvents", L"旋转事件 rotateEvents" };
+static const wchar_t* kNoiseEvFieldLabels[3][7] = {
+    { L"时间(s)", L"目标 X", L"目标 Y", L"缓动 X", L"缓动 Y", nullptr, nullptr },
+    { L"时间(s)", L"中心 X", L"中心 Y", L"缩放 X", L"缩放 Y", L"缓动 X", L"缓动 Y" },
+    { L"时间(s)", L"中心 X", L"中心 Y", L"角度",   L"缓动",   nullptr, nullptr }
+};
+static const int kNoiseEvFieldCount[3] = { 5, 7, 5 };
+static const wchar_t* kNoiseEvShort[3] = { L"添加噪域移动事件", L"添加噪域缩放事件", L"添加噪域旋转事件" };
+
+static int NoiseCurBlock() {
+    int n = (int)g.chart.blocks.size();
+    if (n <= 0) return -1;
+    int b = g.chart.curBlock;
+    if (b < 0) b = 0;
+    if (b >= n) b = n - 1;
+    return b;
+}
+static double NoiseCurChartSec() {
+    double t = ChartSecOfAudio(AudioSecOfFrame(g.frame));
+    return t < 0 ? 0.0 : t;
+}
+static double NoiseEditD(HWND h, double def) {
+    if (!h) return def;
+    wchar_t buf[128];
+    GetWindowTextW(h, buf, 128);
+    return ParseD(buf, def);
+}
+static int NoiseEditI(HWND h, int def) {
+    double d = NoiseEditD(h, (double)def);
+    if (d < -1e9) d = -1e9;
+    if (d > 1e9) d = 1e9;
+    return (int)floor(d + 0.5);
+}
+static void NoiseSetEdit(HWND h, const std::wstring& s) { if (h) SetWindowTextW(h, s.c_str()); }
+static void NoiseSetEditD(HWND h, double v) { if (h) SetWindowTextW(h, FmtNum(v).c_str()); }
+static std::wstring NoiseTimeStr(double t) { return t >= 1e8 ? std::wstring(L"∞") : WFormat(L"%.3f", t); }
+static std::wstring NoiseSec(double t) { return t >= 1e8 ? std::wstring(L"∞") : (FmtNum(t) + L"s"); }
+
+// 左栏卡片：3 行全部关键信息（宽度按 372px 设计，绝不截断）
+static std::wstring NoiseBlockRow(int i, const BlockArea& a) {
+    return WFormat(L"#%d  [%s]  出现 %s  消失 %s\n区域 (%.2f, %.2f) → (%.2f, %.2f)\n激活 %s  停止 %s  事件 %d/%d/%d",
+                   i + 1, a.isSubtract ? L"反转" : L"普通",
+                   NoiseSec(a.appearTime).c_str(), NoiseSec(a.disappearTime).c_str(),
+                   a.x1, a.y1, a.x2, a.y2,
+                   NoiseSec(a.enableTime).c_str(), NoiseSec(a.disableTime).c_str(),
+                   (int)a.moveEvents.size(), (int)a.scaleEvents.size(), (int)a.rotateEvents.size());
+}
+static std::wstring NoiseMoveRow(const BlockMoveEv& e) {
+    return WFormat(L"时间 %s  缓动 X%d / Y%d\n目标中心 (%.2f, %.2f)", NoiseSec(e.time).c_str(), e.easeX, e.easeY, e.x, e.y);
+}
+static std::wstring NoiseScaleRow(const BlockScaleEv& e) {
+    return WFormat(L"时间 %s  缓动 X%d / Y%d\n中心 (%.2f, %.2f)  缩放 %.2f×%.2f", NoiseSec(e.time).c_str(), e.easeX, e.easeY, e.ax, e.ay, e.sx, e.sy);
+}
+static std::wstring NoiseRotRow(const BlockRotEv& e) {
+    return WFormat(L"时间 %s  缓动 %d\n中心 (%.2f, %.2f)  角度 %.1f°", NoiseSec(e.time).c_str(), e.ease, e.ax, e.ay, e.rot);
+}
+
+static void NoiseSeekSec(double sec) {
+    if (sec >= 1e8) { Notice(L"该时间为无限（∞），无需跳转", 1800); return; }
+    int f = FrameOfAudioSec(AudioOfChartSec(sec));
+    if (f < 0) f = 0;
+    if (f > MaxFrame()) f = MaxFrame();
+    SetFrame(f, true);
+    if (g.hwnd) SetForegroundWindow(g.hwnd);
+}
+
+static void NoiseLoadBaseFields(int bi) {
+    if (bi < 0 || bi >= (int)g.chart.blocks.size()) {
+        for (int i = 0; i < 8; i++) NoiseSetEdit(nu.edBase[i], L"");
+        nu.subOn = false;
+        if (nu.btnSub) {
+            SetWindowTextW(nu.btnSub, L"反转噪域 isSubtract：关");
+            InvalidateRect(nu.btnSub, nullptr, TRUE);
+        }
+        return;
+    }
+    const BlockArea& a = g.chart.blocks[(size_t)bi];
+    NoiseSetEditD(nu.edBase[0], a.x1);
+    NoiseSetEditD(nu.edBase[1], a.y1);
+    NoiseSetEditD(nu.edBase[2], a.x2);
+    NoiseSetEditD(nu.edBase[3], a.y2);
+    NoiseSetEditD(nu.edBase[4], a.appearTime);
+    NoiseSetEditD(nu.edBase[5], a.enableTime);
+    NoiseSetEditD(nu.edBase[6], a.disableTime);
+    NoiseSetEditD(nu.edBase[7], a.disappearTime);
+    nu.subOn = a.isSubtract;
+    if (nu.btnSub) {
+        SetWindowTextW(nu.btnSub, nu.subOn ? L"反转噪域 isSubtract：开" : L"反转噪域 isSubtract：关");
+        InvalidateRect(nu.btnSub, nullptr, TRUE);
+    }
+}
+
+static void NoiseClearEventFields(int t) {
+    for (int j = 0; j < kNoiseEvFieldCount[t]; j++) NoiseSetEdit(nu.evEd[t][j], L"");
+}
+
+static void NoiseLoadEventFields(int t) {
+    int bi = NoiseCurBlock();
+    int sel = (int)SendMessageW(nu.evList[t], LB_GETCURSEL, 0, 0);
+    nu.evSel[t] = sel;
+    if (bi < 0 || sel < 0) { NoiseClearEventFields(t); return; }
+    const BlockArea& a = g.chart.blocks[(size_t)bi];
+    if (t == 0) {
+        if (sel >= (int)a.moveEvents.size()) { NoiseClearEventFields(t); return; }
+        const BlockMoveEv& e = a.moveEvents[(size_t)sel];
+        NoiseSetEditD(nu.evEd[t][0], e.time); NoiseSetEditD(nu.evEd[t][1], e.x); NoiseSetEditD(nu.evEd[t][2], e.y);
+        NoiseSetEditD(nu.evEd[t][3], e.easeX); NoiseSetEditD(nu.evEd[t][4], e.easeY);
+    } else if (t == 1) {
+        if (sel >= (int)a.scaleEvents.size()) { NoiseClearEventFields(t); return; }
+        const BlockScaleEv& e = a.scaleEvents[(size_t)sel];
+        NoiseSetEditD(nu.evEd[t][0], e.time); NoiseSetEditD(nu.evEd[t][1], e.ax); NoiseSetEditD(nu.evEd[t][2], e.ay);
+        NoiseSetEditD(nu.evEd[t][3], e.sx); NoiseSetEditD(nu.evEd[t][4], e.sy);
+        NoiseSetEditD(nu.evEd[t][5], e.easeX); NoiseSetEditD(nu.evEd[t][6], e.easeY);
+    } else {
+        if (sel >= (int)a.rotateEvents.size()) { NoiseClearEventFields(t); return; }
+        const BlockRotEv& e = a.rotateEvents[(size_t)sel];
+        NoiseSetEditD(nu.evEd[t][0], e.time); NoiseSetEditD(nu.evEd[t][1], e.ax); NoiseSetEditD(nu.evEd[t][2], e.ay);
+        NoiseSetEditD(nu.evEd[t][3], e.rot); NoiseSetEditD(nu.evEd[t][4], e.ease);
+    }
+}
+
+static int NoiseNearestMove(const BlockArea& a, double t) {
+    int best = -1; double bd = 1e30;
+    for (size_t i = 0; i < a.moveEvents.size(); i++) {
+        double d = fabs(a.moveEvents[i].time - t);
+        if (d < bd) { bd = d; best = (int)i; }
+    }
+    return best;
+}
+static int NoiseNearestScale(const BlockArea& a, double t) {
+    int best = -1; double bd = 1e30;
+    for (size_t i = 0; i < a.scaleEvents.size(); i++) {
+        double d = fabs(a.scaleEvents[i].time - t);
+        if (d < bd) { bd = d; best = (int)i; }
+    }
+    return best;
+}
+static int NoiseNearestRot(const BlockArea& a, double t) {
+    int best = -1; double bd = 1e30;
+    for (size_t i = 0; i < a.rotateEvents.size(); i++) {
+        double d = fabs(a.rotateEvents[i].time - t);
+        if (d < bd) { bd = d; best = (int)i; }
+    }
+    return best;
+}
+
+// evSelIn == nullptr：沿用上次选中的事件；某类型为 -1 时选离当前播放位置最近的事件
+static void NoisePopulateEvents(const int* evSelIn) {
+    int bi = NoiseCurBlock();
+    for (int t = 0; t < 3; t++) {
+        SendMessageW(nu.evList[t], LB_RESETCONTENT, 0, 0);
+        nu.evSel[t] = -1;
+        if (bi < 0 || bi >= (int)g.chart.blocks.size()) { NoiseClearEventFields(t); continue; }
+        const BlockArea& a = g.chart.blocks[(size_t)bi];
+        if (t == 0) {
+            for (size_t i = 0; i < a.moveEvents.size(); i++)
+                SendMessageW(nu.evList[t], LB_ADDSTRING, 0, (LPARAM)NoiseMoveRow(a.moveEvents[i]).c_str());
+        } else if (t == 1) {
+            for (size_t i = 0; i < a.scaleEvents.size(); i++)
+                SendMessageW(nu.evList[t], LB_ADDSTRING, 0, (LPARAM)NoiseScaleRow(a.scaleEvents[i]).c_str());
+        } else {
+            for (size_t i = 0; i < a.rotateEvents.size(); i++)
+                SendMessageW(nu.evList[t], LB_ADDSTRING, 0, (LPARAM)NoiseRotRow(a.rotateEvents[i]).c_str());
+        }
+        int cnt = (int)SendMessageW(nu.evList[t], LB_GETCOUNT, 0, 0);
+        int idx = evSelIn ? evSelIn[t] : nu.evSel[t];
+        if (idx < 0 || idx >= cnt) {
+            double ct = NoiseCurChartSec();
+            if (t == 0) idx = NoiseNearestMove(a, ct);
+            else if (t == 1) idx = NoiseNearestScale(a, ct);
+            else idx = NoiseNearestRot(a, ct);
+        }
+        if (cnt > 0 && idx >= 0 && idx < cnt) {
+            SendMessageW(nu.evList[t], LB_SETCURSEL, (WPARAM)idx, 0);
+            nu.evSel[t] = idx;
+            // 先设置 nu.evSel 再加载字段（NoiseLoadEventFields 会从列表读一次，保持一致）
+            NoiseLoadEventFields(t);
+        } else {
+            nu.evSel[t] = -1;
+            NoiseClearEventFields(t);
+        }
+    }
+}
+
+static void NoiseReloadAll(int blockSel, const int* evSelIn) {
+    nu.loading = true;
+    int nb = (int)g.chart.blocks.size();
+    if (blockSel < 0) blockSel = NoiseCurBlock();
+    if (nb <= 0) blockSel = -1;
+    if (blockSel >= nb) blockSel = nb - 1;
+    g.chart.curBlock = blockSel >= 0 ? blockSel : 0;
+    SendMessageW(nu.blkList, LB_RESETCONTENT, 0, 0);
+    for (int i = 0; i < nb; i++)
+        SendMessageW(nu.blkList, LB_ADDSTRING, 0, (LPARAM)NoiseBlockRow(i, g.chart.blocks[(size_t)i]).c_str());
+    if (blockSel >= 0) SendMessageW(nu.blkList, LB_SETCURSEL, (WPARAM)blockSel, 0);
+    NoiseLoadBaseFields(blockSel);
+    NoisePopulateEvents(evSelIn);
+    nu.loading = false;
+}
+
+static void NoiseAfterEdit(int blockSel, const int* evSelIn, const wchar_t* notice) {
+    FpRecomputeAll();
+    nuSkipSync = true;
+    MarkChartChanged();          // 内部 Refresh() 时会命中 nuSkipSync，只记录 syncedRev 不重建控件
+    nu.syncedRev = g.chartRev;
+    nuSkipSync = false;
+    NoiseReloadAll(blockSel, evSelIn);
+    if (notice && *notice) Notice(notice, 1800);
+}
+
+static void NoiseEditorSyncIfStale() {
+    if (!nu.wnd || !IsWindow(nu.wnd)) return;
+    if (nu.syncedRev == (unsigned)g.chartRev) return;
+    nu.syncedRev = (unsigned)g.chartRev;
+    if (nuSkipSync) { nuSkipSync = false; return; }
+    int evs[3] = { nu.evSel[0], nu.evSel[1], nu.evSel[2] };
+    NoiseReloadAll(-1, evs);
+}
+
+// ---- 基础属性 ----
+static void NoiseApplyBase() {
+    int bi = NoiseCurBlock();
+    if (bi < 0) { MessageBoxW(nu.wnd, L"当前谱面还没有噪域，请先点“新建噪域”。", L"噪域事件", MB_OK | MB_ICONINFORMATION); return; }
+    BlockArea a = g.chart.blocks[(size_t)bi];
+    a.x1 = NoiseEditD(nu.edBase[0], a.x1); a.y1 = NoiseEditD(nu.edBase[1], a.y1);
+    a.x2 = NoiseEditD(nu.edBase[2], a.x2); a.y2 = NoiseEditD(nu.edBase[3], a.y2);
+    if (a.x1 > a.x2) { double t = a.x1; a.x1 = a.x2; a.x2 = t; }
+    if (a.y1 > a.y2) { double t = a.y1; a.y1 = a.y2; a.y2 = t; }
+    a.x1 = ClampD(a.x1, 0.0, 1.0); a.x2 = ClampD(a.x2, 0.0, 1.0);
+    a.y1 = ClampD(a.y1, 0.0, 1.0); a.y2 = ClampD(a.y2, 0.0, 1.0);
+    if (a.x2 - a.x1 < 1e-4 || a.y2 - a.y1 < 1e-4) {
+        MessageBoxW(nu.wnd, L"噪域矩形的宽度和高度必须大于 0（左下角与右上角不能重合）。", L"噪域事件", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    a.appearTime = NoiseEditD(nu.edBase[4], a.appearTime);
+    a.enableTime = NoiseEditD(nu.edBase[5], a.enableTime);
+    a.disableTime = NoiseEditD(nu.edBase[6], a.disableTime);
+    a.disappearTime = NoiseEditD(nu.edBase[7], a.disappearTime);
+    if (a.appearTime < 0) a.appearTime = 0;
+    if (a.enableTime < a.appearTime) a.enableTime = a.appearTime;
+    if (a.disableTime < a.enableTime) a.disableTime = a.enableTime;
+    if (a.disappearTime < a.disableTime) a.disappearTime = a.disableTime;
+    a.isSubtract = nu.subOn;
+    PushUndo(L"修改噪域属性");
+    g.chart.blocks[(size_t)bi] = a;
+    int evs[3] = { nu.evSel[0], nu.evSel[1], nu.evSel[2] };
+    NoiseAfterEdit(bi, evs, L"已应用噪域基础属性");
+}
+
+static void NoiseSetBaseTimeField(int field, double sec) {
+    if (field < 4 || field > 7) return;
+    if (field > 0 && NoiseCurBlock() < 0) return;
+    NoiseSetEditD(nu.edBase[field], sec);
+    NoiseApplyBase();
+}
+
+static void NoiseNewBlock() {
+    BlockArea a;
+    double t = NoiseCurChartSec();
+    a.appearTime = t; a.enableTime = t;
+    a.disableTime = t + 1.0; a.disappearTime = t + 2.0;
+    PushUndo(L"新建噪域");
+    g.chart.blocks.push_back(a);
+    int ni = (int)g.chart.blocks.size() - 1;
+    int none[3] = { -1, -1, -1 };
+    NoiseAfterEdit(ni, none, L"已新建噪域（起点=当前帧，默认持续 2 秒）");
+}
+
+static void NoiseDupBlock() {
+    int bi = NoiseCurBlock();
+    if (bi < 0) { MessageBoxW(nu.wnd, L"没有可复制的噪域。", L"噪域事件", MB_OK | MB_ICONINFORMATION); return; }
+    BlockArea a = g.chart.blocks[(size_t)bi];
+    double srcT = a.appearTime;
+    double cur = NoiseCurChartSec();
+    double dEn = a.enableTime - srcT; if (dEn < 0) dEn = 0;
+    double dDis = a.disableTime >= 1e8 ? 1e9 : (a.disableTime - srcT);
+    double dGone = a.disappearTime >= 1e8 ? 1e9 : (a.disappearTime - srcT);
+    if (dDis < dEn) dDis = dEn;
+    if (dGone < dDis) dGone = dDis;
+    double shift = cur - srcT;
+    a.appearTime = cur;
+    a.enableTime = cur + dEn;
+    a.disableTime = dDis >= 1e8 ? 1e9 : cur + dDis;
+    a.disappearTime = dGone >= 1e8 ? 1e9 : cur + dGone;
+    for (size_t i = 0; i < a.moveEvents.size(); i++) a.moveEvents[i].time = std::max(0.0, a.moveEvents[i].time + shift);
+    for (size_t i = 0; i < a.scaleEvents.size(); i++) a.scaleEvents[i].time = std::max(0.0, a.scaleEvents[i].time + shift);
+    for (size_t i = 0; i < a.rotateEvents.size(); i++) a.rotateEvents[i].time = std::max(0.0, a.rotateEvents[i].time + shift);
+    PushUndo(L"复制噪域到当前帧");
+    g.chart.blocks.push_back(a);
+    int ni = (int)g.chart.blocks.size() - 1;
+    int none[3] = { -1, -1, -1 };
+    NoiseAfterEdit(ni, none, L"已复制噪域到当前帧");
+}
+
+static void NoiseDelBlock() {
+    int bi = NoiseCurBlock();
+    if (bi < 0) return;
+    wchar_t msg[256];
+    _snwprintf(msg, 255, L"确定删除噪域 #%d（连同它的移动/缩放/旋转事件）吗？\n可以用主窗口 Ctrl+Z 撤销。", bi + 1);
+    msg[255] = 0;
+    if (MessageBoxW(nu.wnd, msg, L"删除噪域", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    PushUndo(WFormat(L"删除噪域 #%d", bi + 1));
+    g.chart.blocks.erase(g.chart.blocks.begin() + bi);
+    int nb = (int)g.chart.blocks.size();
+    int ni = bi < nb ? bi : nb - 1;
+    int none[3] = { -1, -1, -1 };
+    NoiseAfterEdit(ni, none, WFormat(L"已删除噪域 #%d", bi + 1).c_str());
+}
+
+// ---- 子事件 ----
+static int NoiseFindMove(const std::vector<BlockMoveEv>& v, const BlockMoveEv& e) {
+    for (int i = (int)v.size() - 1; i >= 0; i--)
+        if (fabs(v[(size_t)i].time - e.time) < 1e-9 && fabs(v[(size_t)i].x - e.x) < 1e-9 && fabs(v[(size_t)i].y - e.y) < 1e-9) return i;
+    return v.empty() ? -1 : 0;
+}
+static int NoiseFindScale(const std::vector<BlockScaleEv>& v, const BlockScaleEv& e) {
+    for (int i = (int)v.size() - 1; i >= 0; i--)
+        if (fabs(v[(size_t)i].time - e.time) < 1e-9 && fabs(v[(size_t)i].sx - e.sx) < 1e-9 && fabs(v[(size_t)i].sy - e.sy) < 1e-9) return i;
+    return v.empty() ? -1 : 0;
+}
+static int NoiseFindRot(const std::vector<BlockRotEv>& v, const BlockRotEv& e) {
+    for (int i = (int)v.size() - 1; i >= 0; i--)
+        if (fabs(v[(size_t)i].time - e.time) < 1e-9 && fabs(v[(size_t)i].rot - e.rot) < 1e-9) return i;
+    return v.empty() ? -1 : 0;
+}
+static bool MoveLess(const BlockMoveEv& a, const BlockMoveEv& b) { return a.time < b.time; }
+static bool ScaleLess(const BlockScaleEv& a, const BlockScaleEv& b) { return a.time < b.time; }
+static bool RotLess(const BlockRotEv& a, const BlockRotEv& b) { return a.time < b.time; }
+
+static void NoiseEvAdd(int t) {
+    int bi = NoiseCurBlock();
+    if (bi < 0) return;
+    BlockArea a = g.chart.blocks[(size_t)bi];
+    double cur = NoiseCurChartSec();
+    BlockEvalState st = EvalBlockArea(a, cur);
+    double cx = (a.x1 + a.x2) * 0.5, cy = (a.y1 + a.y2) * 0.5;
+    if (st.visible) { cx = (st.x[0] + st.x[1] + st.x[2] + st.x[3]) * 0.25; cy = (st.y[0] + st.y[1] + st.y[2] + st.y[3]) * 0.25; }
+    int idx = -1;
+    PushUndo(kNoiseEvShort[t]);
+    if (t == 0) {
+        BlockMoveEv e; e.time = cur; e.x = ClampD(cx, 0.0, 1.0); e.y = ClampD(cy, 0.0, 1.0); e.easeX = 0; e.easeY = 0;
+        g.chart.blocks[(size_t)bi].moveEvents.push_back(e);
+        std::stable_sort(g.chart.blocks[(size_t)bi].moveEvents.begin(), g.chart.blocks[(size_t)bi].moveEvents.end(), MoveLess);
+        idx = NoiseFindMove(g.chart.blocks[(size_t)bi].moveEvents, e);
+    } else if (t == 1) {
+        BlockScaleEv e; e.time = cur; e.ax = ClampD(cx, 0.0, 1.0); e.ay = ClampD(cy, 0.0, 1.0); e.sx = 1; e.sy = 1; e.easeX = 0; e.easeY = 0;
+        g.chart.blocks[(size_t)bi].scaleEvents.push_back(e);
+        std::stable_sort(g.chart.blocks[(size_t)bi].scaleEvents.begin(), g.chart.blocks[(size_t)bi].scaleEvents.end(), ScaleLess);
+        idx = NoiseFindScale(g.chart.blocks[(size_t)bi].scaleEvents, e);
+    } else {
+        BlockRotEv e; e.time = cur; e.ax = ClampD(cx, 0.0, 1.0); e.ay = ClampD(cy, 0.0, 1.0); e.rot = 0; e.ease = 0;
+        g.chart.blocks[(size_t)bi].rotateEvents.push_back(e);
+        std::stable_sort(g.chart.blocks[(size_t)bi].rotateEvents.begin(), g.chart.blocks[(size_t)bi].rotateEvents.end(), RotLess);
+        idx = NoiseFindRot(g.chart.blocks[(size_t)bi].rotateEvents, e);
+    }
+    int evs[3] = { nu.evSel[0], nu.evSel[1], nu.evSel[2] };
+    evs[t] = idx;
+    NoiseAfterEdit(bi, evs, kNoiseEvShort[t]);
+}
+
+static void NoiseEvDup(int t) {
+    int bi = NoiseCurBlock();
+    if (bi < 0) return;
+    int sel = (int)SendMessageW(nu.evList[t], LB_GETCURSEL, 0, 0);
+    if (sel < 0) { MessageBoxW(nu.wnd, L"请先在事件列表里选中一条事件。", L"噪域事件", MB_OK | MB_ICONINFORMATION); return; }
+    BlockArea& a = g.chart.blocks[(size_t)bi];
+    double cur = NoiseCurChartSec();
+    int idx = -1;
+    PushUndo(L"克隆噪域事件到当前帧");
+    if (t == 0) {
+        if (sel >= (int)a.moveEvents.size()) return;
+        BlockMoveEv e = a.moveEvents[(size_t)sel]; e.time = cur;
+        a.moveEvents.push_back(e); std::stable_sort(a.moveEvents.begin(), a.moveEvents.end(), MoveLess);
+        idx = NoiseFindMove(a.moveEvents, e);
+    } else if (t == 1) {
+        if (sel >= (int)a.scaleEvents.size()) return;
+        BlockScaleEv e = a.scaleEvents[(size_t)sel]; e.time = cur;
+        a.scaleEvents.push_back(e); std::stable_sort(a.scaleEvents.begin(), a.scaleEvents.end(), ScaleLess);
+        idx = NoiseFindScale(a.scaleEvents, e);
+    } else {
+        if (sel >= (int)a.rotateEvents.size()) return;
+        BlockRotEv e = a.rotateEvents[(size_t)sel]; e.time = cur;
+        a.rotateEvents.push_back(e); std::stable_sort(a.rotateEvents.begin(), a.rotateEvents.end(), RotLess);
+        idx = NoiseFindRot(a.rotateEvents, e);
+    }
+    int evs[3] = { nu.evSel[0], nu.evSel[1], nu.evSel[2] };
+    evs[t] = idx;
+    NoiseAfterEdit(bi, evs, L"已克隆噪域事件到当前帧");
+}
+
+static void NoiseEvDel(int t) {
+    int bi = NoiseCurBlock();
+    if (bi < 0) return;
+    int sel = (int)SendMessageW(nu.evList[t], LB_GETCURSEL, 0, 0);
+    if (sel < 0) return;
+    BlockArea& a = g.chart.blocks[(size_t)bi];
+    PushUndo(L"删除噪域事件");
+    int cntAfter = 0;
+    if (t == 0 && sel < (int)a.moveEvents.size()) { a.moveEvents.erase(a.moveEvents.begin() + sel); cntAfter = (int)a.moveEvents.size(); }
+    else if (t == 1 && sel < (int)a.scaleEvents.size()) { a.scaleEvents.erase(a.scaleEvents.begin() + sel); cntAfter = (int)a.scaleEvents.size(); }
+    else if (t == 2 && sel < (int)a.rotateEvents.size()) { a.rotateEvents.erase(a.rotateEvents.begin() + sel); cntAfter = (int)a.rotateEvents.size(); }
+    int evs[3] = { nu.evSel[0], nu.evSel[1], nu.evSel[2] };
+    evs[t] = cntAfter > 0 ? std::min(sel, cntAfter - 1) : -1;
+    NoiseAfterEdit(bi, evs, L"已删除噪域事件");
+}
+
+static void NoiseEvApply(int t) {
+    int bi = NoiseCurBlock();
+    if (bi < 0) return;
+    int sel = (int)SendMessageW(nu.evList[t], LB_GETCURSEL, 0, 0);
+    if (sel < 0) {
+        MessageBoxW(nu.wnd, L"请先在左边的事件列表里选中一条事件再应用。", L"噪域事件", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    BlockArea a = g.chart.blocks[(size_t)bi];
+    int idx = -1;
+    if (t == 0) {
+        if (sel >= (int)a.moveEvents.size()) return;
+        BlockMoveEv e = a.moveEvents[(size_t)sel];
+        e.time = NoiseEditD(nu.evEd[t][0], e.time);
+        e.x = ClampD(NoiseEditD(nu.evEd[t][1], e.x), 0.0, 1.0);
+        e.y = ClampD(NoiseEditD(nu.evEd[t][2], e.y), 0.0, 1.0);
+        e.easeX = ClampI(NoiseEditI(nu.evEd[t][3], e.easeX), 0, 29);
+        e.easeY = ClampI(NoiseEditI(nu.evEd[t][4], e.easeY), 0, 29);
+        if (e.time < 0) e.time = 0;
+        PushUndo(L"修改噪域移动事件");
+        a.moveEvents[(size_t)sel] = e;
+        std::stable_sort(a.moveEvents.begin(), a.moveEvents.end(), MoveLess);
+        idx = NoiseFindMove(a.moveEvents, e);
+    } else if (t == 1) {
+        if (sel >= (int)a.scaleEvents.size()) return;
+        BlockScaleEv e = a.scaleEvents[(size_t)sel];
+        e.time = NoiseEditD(nu.evEd[t][0], e.time);
+        e.ax = ClampD(NoiseEditD(nu.evEd[t][1], e.ax), 0.0, 1.0);
+        e.ay = ClampD(NoiseEditD(nu.evEd[t][2], e.ay), 0.0, 1.0);
+        e.sx = NoiseEditD(nu.evEd[t][3], e.sx);
+        e.sy = NoiseEditD(nu.evEd[t][4], e.sy);
+        e.easeX = ClampI(NoiseEditI(nu.evEd[t][5], e.easeX), 0, 29);
+        e.easeY = ClampI(NoiseEditI(nu.evEd[t][6], e.easeY), 0, 29);
+        if (e.time < 0) e.time = 0;
+        PushUndo(L"修改噪域缩放事件");
+        a.scaleEvents[(size_t)sel] = e;
+        std::stable_sort(a.scaleEvents.begin(), a.scaleEvents.end(), ScaleLess);
+        idx = NoiseFindScale(a.scaleEvents, e);
+    } else {
+        if (sel >= (int)a.rotateEvents.size()) return;
+        BlockRotEv e = a.rotateEvents[(size_t)sel];
+        e.time = NoiseEditD(nu.evEd[t][0], e.time);
+        e.ax = ClampD(NoiseEditD(nu.evEd[t][1], e.ax), 0.0, 1.0);
+        e.ay = ClampD(NoiseEditD(nu.evEd[t][2], e.ay), 0.0, 1.0);
+        e.rot = NoiseEditD(nu.evEd[t][3], e.rot);
+        e.ease = ClampI(NoiseEditI(nu.evEd[t][4], e.ease), 0, 29);
+        if (e.time < 0) e.time = 0;
+        PushUndo(L"修改噪域旋转事件");
+        a.rotateEvents[(size_t)sel] = e;
+        std::stable_sort(a.rotateEvents.begin(), a.rotateEvents.end(), RotLess);
+        idx = NoiseFindRot(a.rotateEvents, e);
+    }
+    g.chart.blocks[(size_t)bi] = a;
+    int evs[3] = { nu.evSel[0], nu.evSel[1], nu.evSel[2] };
+    evs[t] = idx;
+    NoiseAfterEdit(bi, evs, L"已应用噪域事件");
+}
+
+static void NoiseEvJump(int t) {
+    int bi = NoiseCurBlock();
+    int sel = (int)SendMessageW(nu.evList[t], LB_GETCURSEL, 0, 0);
+    if (bi < 0 || sel < 0) return;
+    const BlockArea& a = g.chart.blocks[(size_t)bi];
+    double tm = 0;
+    if (t == 0 && sel < (int)a.moveEvents.size()) tm = a.moveEvents[(size_t)sel].time;
+    else if (t == 1 && sel < (int)a.scaleEvents.size()) tm = a.scaleEvents[(size_t)sel].time;
+    else if (t == 2 && sel < (int)a.rotateEvents.size()) tm = a.rotateEvents[(size_t)sel].time;
+    else return;
+    NoiseSeekSec(tm);
+}
+
+// ---- 窗口控件（暗色主题：自绘列表卡片 / 自绘按钮 / 暗色输入框）----
+enum {
+    NUI_ST_LEFT_HDR = 2300, NUI_ST_BASE_HDR, NUI_ST_EV_HDR,
+    NUI_ST_EVCOL0, NUI_ST_EVCOL1, NUI_ST_EVCOL2,
+    NUI_ST_NOTE, NUI_ST_INF
+};
+static const COLORREF NC_BG     = RGB(13, 18, 28);
+static const COLORREF NC_EDIT   = RGB(9, 13, 21);
+static const COLORREF NC_LIST   = RGB(18, 25, 37);
+static const COLORREF NC_BORDER = RGB(48, 64, 86);
+static const COLORREF NC_ACCENT = RGB(255, 198, 84);
+static const COLORREF NC_BLUE   = RGB(128, 204, 255);
+
+static HWND NoiseAddLabel(HWND p, int id, const wchar_t* text, int x, int y, int w, int h,
+                          bool bold = false, bool rightAlign = false) {
+    DWORD st = WS_CHILD | WS_VISIBLE | (rightAlign ? SS_RIGHT : SS_LEFT);
+    HWND c = CreateWindowExW(0, L"STATIC", text, st, x, y, w, h, p,
+                             (HMENU)(INT_PTR)id, GetModuleHandleW(nullptr), nullptr);
+    if (c) SendMessageW(c, WM_SETFONT, (WPARAM)((bold && nu.fontB) ? nu.fontB : nu.font), TRUE);
+    return c;
+}
+static HWND NoiseAddEdit(HWND p, int id, int x, int y, int w, int h) {
+    HWND c = CreateWindowExW(0, L"EDIT", L"",
+                             WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP,
+                             x, y, w, h, p, (HMENU)(INT_PTR)id, GetModuleHandleW(nullptr), nullptr);
+    if (c) SendMessageW(c, WM_SETFONT, (WPARAM)nu.font, TRUE);
+    return c;
+}
+static HWND NoiseAddBtn(HWND p, int id, const wchar_t* text, int x, int y, int w, int h) {
+    HWND c = CreateWindowExW(0, L"BUTTON", text, WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
+                             x, y, w, h, p, (HMENU)(INT_PTR)id, GetModuleHandleW(nullptr), nullptr);
+    if (c) SendMessageW(c, WM_SETFONT, (WPARAM)nu.font, TRUE);
+    return c;
+}
+static HWND NoiseAddList(HWND p, int id, int x, int y, int w, int h) {
+    HWND c = CreateWindowExW(0, L"LISTBOX", L"",
+                             WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT |
+                             LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | WS_TABSTOP,
+                             x, y, w, h, p, (HMENU)(INT_PTR)id, GetModuleHandleW(nullptr), nullptr);
+    if (c) SendMessageW(c, WM_SETFONT, (WPARAM)nu.font, TRUE);
+    return c;
+}
+
+enum { NBK_NORMAL = 0, NBK_ADD, NBK_PRIMARY, NBK_DANGER, NBK_SEEK, NBK_TOGGLE };
+static int NoiseBtnKind(int id) {
+    if (id == NUI_BLOCK_CHK) return NBK_TOGGLE;
+    if (id == NUI_BLOCK_DEL) return NBK_DANGER;
+    if (id == NUI_BLOCK_NEW) return NBK_ADD;
+    if (id == NUI_BLOCK_APPLY) return NBK_PRIMARY;
+    if (id >= NUI_BLOCK_JAPPEAR && id <= NUI_BLOCK_JDISAPPEAR) return NBK_SEEK;
+    if (id >= NUI_BLOCK_SETAPPEAR && id <= NUI_BLOCK_SETDISAPPEAR) return NBK_SEEK;
+    if (id >= NUI_EV_BASE && id < NUI_EV_BASE + 3 * NUI_EV_STRIDE) {
+        int sub = (id - NUI_EV_BASE) % NUI_EV_STRIDE;
+        if (sub == 1) return NBK_ADD;
+        if (sub == 2) return NBK_NORMAL;
+        if (sub == 3) return NBK_DANGER;
+        if (sub == 4) return NBK_PRIMARY;
+    }
+    return NBK_NORMAL;
+}
+
+static void NoiseDrawButton(const DRAWITEMSTRUCT* dis) {
+    HDC dc = dis->hDC;
+    RECT rc = dis->rcItem;
+    int id = (int)dis->CtlID;
+    int kind = NoiseBtnKind(id);
+    bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+    COLORREF fill = RGB(30, 40, 56), border = RGB(58, 76, 100), text = RGB(212, 224, 242);
+    if (kind == NBK_ADD) { fill = RGB(24, 48, 74); border = RGB(54, 108, 156); text = RGB(170, 224, 255); }
+    else if (kind == NBK_PRIMARY) { fill = RGB(232, 178, 64); border = RGB(255, 210, 116); text = RGB(22, 25, 32); }
+    else if (kind == NBK_DANGER) { fill = RGB(54, 26, 32); border = RGB(118, 56, 64); text = RGB(255, 154, 154); }
+    else if (kind == NBK_SEEK) { fill = RGB(22, 30, 44); border = RGB(44, 58, 78); text = RGB(174, 192, 216); }
+    else if (kind == NBK_TOGGLE) {
+        if (nu.subOn) { fill = RGB(70, 48, 20); border = RGB(232, 178, 64); text = RGB(255, 216, 136); }
+        else { fill = RGB(22, 30, 44); border = RGB(50, 64, 86); text = RGB(158, 176, 200); }
+    }
+    if (pressed) {
+        if (kind == NBK_PRIMARY) { fill = RGB(198, 148, 48); border = RGB(255, 210, 116); }
+        else if (kind == NBK_DANGER) { fill = RGB(76, 34, 42); }
+        else if (kind == NBK_TOGGLE && nu.subOn) { fill = RGB(88, 62, 28); }
+        else { fill = RGB(38, 52, 72); }
+    }
+    HBRUSH br = CreateSolidBrush(fill);
+    HPEN pen = CreatePen(PS_SOLID, 1, border);
+    HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
+    RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, 8, 8);
+    SelectObject(dc, ob); SelectObject(dc, op);
+    DeleteObject(br); DeleteObject(pen);
+
+    wchar_t txt[256];
+    GetWindowTextW(dis->hwndItem, txt, 256);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, text);
+    HFONT of = (HFONT)SelectObject(dc, nu.font);
+    RECT tr = rc;
+    tr.left += 4; tr.right -= 4;
+    if (pressed) OffsetRect(&tr, 0, 1);
+    DrawTextW(dc, txt, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    SelectObject(dc, of);
+}
+
+static void NoiseDrawListItem(const DRAWITEMSTRUCT* dis) {
+    HDC dc = dis->hDC;
+    RECT rc = dis->rcItem;
+    bool sel = (dis->itemState & ODS_SELECTED) != 0;
+    bool isBlock = (dis->CtlID == NUI_BLOCK_LIST);
+    COLORREF fill = sel ? RGB(34, 52, 78) : (((dis->itemID & 1) == 0) ? RGB(20, 28, 42) : RGB(17, 24, 36));
+    HBRUSH br = CreateSolidBrush(fill);
+    FillRect(dc, &rc, br);
+    DeleteObject(br);
+    if (sel) {
+        RECT bar = { rc.left, rc.top, rc.left + 4, rc.bottom };
+        HBRUSH ab = CreateSolidBrush(isBlock ? NC_ACCENT : NC_BLUE);
+        FillRect(dc, &bar, ab);
+        DeleteObject(ab);
+    }
+    RECT sep = { rc.left + 8, rc.bottom - 1, rc.right - 8, rc.bottom };
+    HBRUSH sb = CreateSolidBrush(RGB(34, 46, 64));
+    FillRect(dc, &sep, sb);
+    DeleteObject(sb);
+
+    wchar_t buf[512];
+    buf[0] = 0;
+    SendMessageW(dis->hwndItem, LB_GETTEXT, (WPARAM)dis->itemID, (LPARAM)buf);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, sel ? RGB(246, 250, 255) : RGB(204, 218, 236));
+    HFONT of = (HFONT)SelectObject(dc, nu.font);
+    RECT tr = { rc.left + 14, rc.top + (isBlock ? 5 : 4), rc.right - 10, rc.bottom - 2 };
+    DrawTextW(dc, buf, -1, &tr, DT_LEFT | DT_TOP | DT_NOPREFIX | DT_NOFULLWIDTHCHARBREAK);
+    SelectObject(dc, of);
+}
+
+static void NoiseDrawBorderRect(HDC dc, RECT r) {
+    HBRUSH br = CreateSolidBrush(NC_BORDER);
+    RECT t;
+    t = r; t.bottom = r.top + 1; FillRect(dc, &t, br);
+    t = r; t.top = r.bottom - 1; FillRect(dc, &t, br);
+    t = r; t.right = r.left + 1; FillRect(dc, &t, br);
+    t = r; t.left = r.right - 1; FillRect(dc, &t, br);
+    DeleteObject(br);
+}
+
+static void NoiseCreateControls(HWND wnd) {
+    // ---- 左栏：噪域卡片列表与操作 ----
+    NoiseAddLabel(wnd, NUI_ST_LEFT_HDR, L"噪域列表  ·  双击卡片跳到出现时间", 16, 10, 372, 22, true);
+    nu.blkList = NoiseAddList(wnd, NUI_BLOCK_LIST, 16, 36, 372, 344);
+    SendMessageW(nu.blkList, LB_SETITEMHEIGHT, 0, (LPARAM)66);
+
+    int bw3 = (372 - 8) / 3;
+    NoiseAddBtn(wnd, NUI_BLOCK_NEW, L"＋ 新建噪域", 16, 386, bw3, 30);
+    NoiseAddBtn(wnd, NUI_BLOCK_DUP, L"复制到当前", 16 + bw3 + 4, 386, bw3, 30);
+    NoiseAddBtn(wnd, NUI_BLOCK_DEL, L"删除噪域", 16 + (bw3 + 4) * 2, 386, bw3, 30);
+
+    NoiseAddLabel(wnd, NUI_ST_NOTE, L"跳转到时间", 16, 424, 372, 18);
+    int bw4 = (372 - 12) / 4;
+    NoiseAddBtn(wnd, NUI_BLOCK_JAPPEAR, L"▶ 出现", 16, 442, bw4, 26);
+    NoiseAddBtn(wnd, NUI_BLOCK_JENABLE, L"▶ 激活", 16 + (bw4 + 4), 442, bw4, 26);
+    NoiseAddBtn(wnd, NUI_BLOCK_JDISABLE, L"▶ 停止", 16 + (bw4 + 4) * 2, 442, bw4, 26);
+    NoiseAddBtn(wnd, NUI_BLOCK_JDISAPPEAR, L"▶ 消失", 16 + (bw4 + 4) * 3, 442, bw4, 26);
+
+    NoiseAddLabel(wnd, NUI_ST_NOTE, L"把时间设为当前播放帧", 16, 476, 372, 18);
+    NoiseAddBtn(wnd, NUI_BLOCK_SETAPPEAR, L"出现=当前", 16, 494, bw4, 26);
+    NoiseAddBtn(wnd, NUI_BLOCK_SETENABLE, L"激活=当前", 16 + (bw4 + 4), 494, bw4, 26);
+    NoiseAddBtn(wnd, NUI_BLOCK_SETDISABLE, L"停止=当前", 16 + (bw4 + 4) * 2, 494, bw4, 26);
+    NoiseAddBtn(wnd, NUI_BLOCK_SETDISAPPEAR, L"消失=当前", 16 + (bw4 + 4) * 3, 494, bw4, 26);
+
+    NoiseAddLabel(wnd, NUI_ST_NOTE,
+        L"说明：时间单位为秒（1 帧 = 0.001 秒）\n· 停止/消失填 1000000000 表示 ∞\n· 事件多条时，相邻按后一条的缓动过渡\n· 双击列表跳到对应时间\n· 修改可用 Ctrl+Z / Ctrl+Y 撤销重做",
+        16, 530, 372, 104);
+
+    // ---- 右上：基础属性 ----
+    NoiseAddLabel(wnd, NUI_ST_BASE_HDR, L"基础属性", 412, 10, 200, 22, true);
+    NoiseAddLabel(wnd, NUI_ST_INF, L"坐标 0~1 归一化  ·  时间单位：秒  ·  ∞ 填 1000000000", 690, 13, 514, 18, false, true);
+    static const wchar_t* baseLabels[8] = {
+        L"左下 X", L"左下 Y", L"右上 X", L"右上 Y",
+        L"出现时间 (s)", L"激活时间 (s)", L"停止时间 (s)", L"消失时间 (s)"
+    };
+    for (int i = 0; i < 8; i++) {
+        int col = i % 4, row = i / 4;
+        int cx = 412 + col * 200;
+        int ly = row == 0 ? 38 : 90;
+        int ey = row == 0 ? 56 : 108;
+        NoiseAddLabel(wnd, 0, baseLabels[i], cx, ly, 190, 18);
+        nu.edBase[i] = NoiseAddEdit(wnd, NUI_BASE_EDIT0 + i, cx, ey, 190, 26);
+    }
+    nu.btnSub = NoiseAddBtn(wnd, NUI_BLOCK_CHK, L"反转噪域 isSubtract：关", 412, 142, 236, 30);
+    NoiseAddBtn(wnd, NUI_BLOCK_APPLY, L"应用基础属性", 982, 142, 220, 30);
+
+    // ---- 右下：三类动画事件 ----
+    NoiseAddLabel(wnd, NUI_ST_EV_HDR, L"噪域动画事件", 412, 180, 210, 22, true);
+    NoiseAddLabel(wnd, NUI_ST_INF, L"每栏独立：＋当前帧 / 克隆 / 删除，改完点应用  ·  双击列表跳到事件时间", 620, 183, 584, 18, false, true);
+    for (int t = 0; t < 3; t++) {
+        int cx = 412 + t * 269;
+        int base = NUI_EV_BASE + t * NUI_EV_STRIDE;
+        NoiseAddLabel(wnd, NUI_ST_EVCOL0 + t, kNoiseEvNames[t], cx, 206, 254, 20, true);
+        nu.evList[t] = NoiseAddList(wnd, base, cx, 228, 254, 134);
+        SendMessageW(nu.evList[t], LB_SETITEMHEIGHT, 0, (LPARAM)44);
+        NoiseAddBtn(wnd, base + 1, L"＋ 当前帧", cx, 366, 106, 26);
+        NoiseAddBtn(wnd, base + 2, L"克隆", cx + 112, 366, 68, 26);
+        NoiseAddBtn(wnd, base + 3, L"删除", cx + 186, 366, 68, 26);
+        for (int j = 0; j < kNoiseEvFieldCount[t]; j++) {
+            int fy = 396 + j * 28;
+            NoiseAddLabel(wnd, 0, kNoiseEvFieldLabels[t][j], cx, fy + 5, 64, 18);
+            nu.evEd[t][j] = NoiseAddEdit(wnd, base + 10 + j, cx + 68, fy, 186, 24);
+        }
+        NoiseAddBtn(wnd, base + 4, t == 0 ? L"应用移动事件" : (t == 1 ? L"应用缩放事件" : L"应用旋转事件"), cx, 606, 254, 30);
+    }
+}
+
+static void NoiseOnBlockSelChanged() {
+    if (nu.loading) return;
+    int sel = (int)SendMessageW(nu.blkList, LB_GETCURSEL, 0, 0);
+    if (sel < 0 || sel >= (int)g.chart.blocks.size()) return;
+    g.chart.curBlock = sel;
+    for (int t = 0; t < 3; t++) nu.evSel[t] = -1;
+    NoiseLoadBaseFields(sel);
+    NoisePopulateEvents(nullptr);
+}
+
+static LRESULT CALLBACK NoiseWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)wp;
+        HWND ctl = (HWND)lp;
+        int id = ctl ? GetDlgCtrlID(ctl) : 0;
+        SetBkMode(dc, TRANSPARENT);
+        if (id == NUI_ST_LEFT_HDR || id == NUI_ST_BASE_HDR || id == NUI_ST_EV_HDR)
+            SetTextColor(dc, NC_ACCENT);
+        else if (id >= NUI_ST_EVCOL0 && id <= NUI_ST_EVCOL2)
+            SetTextColor(dc, NC_BLUE);
+        else if (id == NUI_ST_NOTE || id == NUI_ST_INF)
+            SetTextColor(dc, RGB(132, 152, 178));
+        else
+            SetTextColor(dc, RGB(178, 194, 216));
+        return (LRESULT)(nu.brBg ? nu.brBg : GetStockObject(BLACK_BRUSH));
+    }
+    case WM_CTLCOLOREDIT: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, RGB(232, 240, 250));
+        SetBkColor(dc, NC_EDIT);
+        return (LRESULT)(nu.brEdit ? nu.brEdit : GetStockObject(BLACK_BRUSH));
+    }
+    case WM_CTLCOLORLISTBOX: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, RGB(220, 230, 244));
+        SetBkColor(dc, NC_LIST);
+        return (LRESULT)(nu.brList ? nu.brList : GetStockObject(BLACK_BRUSH));
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT cr;
+        GetClientRect(hwnd, &cr);
+        HBRUSH bg = nu.brBg ? nu.brBg : (HBRUSH)GetStockObject(BLACK_BRUSH);
+        FillRect(dc, &cr, bg);
+        RECT lr = { 15, 35, 389, 381 };
+        NoiseDrawBorderRect(dc, lr);
+        for (int t = 0; t < 3; t++) {
+            int cx = 412 + t * 269;
+            RECT er = { cx - 1, 227, cx + 255, 363 };
+            NoiseDrawBorderRect(dc, er);
+        }
+        // 左右分栏的细竖线
+        RECT vl = { 401, 12, 402, 642 };
+        HBRUSH vb = CreateSolidBrush(RGB(34, 46, 64));
+        FillRect(dc, &vl, vb);
+        DeleteObject(vb);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_DRAWITEM: {
+        DRAWITEMSTRUCT* dis = (DRAWITEMSTRUCT*)lp;
+        if (!dis) break;
+        int id = (int)dis->CtlID;
+        if (dis->CtlType == ODT_BUTTON) { NoiseDrawButton(dis); return TRUE; }
+        if (id == NUI_BLOCK_LIST || (id >= NUI_EV_BASE && id < NUI_EV_BASE + 3 * NUI_EV_STRIDE &&
+                                     ((id - NUI_EV_BASE) % NUI_EV_STRIDE) == 0)) {
+            NoiseDrawListItem(dis);
+            return TRUE;
+        }
+        break;
+    }
+    case WM_MEASUREITEM: {
+        MEASUREITEMSTRUCT* m = (MEASUREITEMSTRUCT*)lp;
+        if (m) {
+            if (m->CtlID == NUI_BLOCK_LIST) { m->itemHeight = 66; return TRUE; }
+            if (m->CtlID >= NUI_EV_BASE && m->CtlID < NUI_EV_BASE + 3 * NUI_EV_STRIDE &&
+                ((m->CtlID - NUI_EV_BASE) % NUI_EV_STRIDE) == 0) { m->itemHeight = 44; return TRUE; }
+        }
+        break;
+    }
+    case WM_COMMAND: {
+        int id = LOWORD(wp), code = HIWORD(wp);
+        if (id == NUI_BLOCK_LIST) {
+            if (code == LBN_SELCHANGE) { NoiseOnBlockSelChanged(); return 0; }
+            if (code == LBN_DBLCLK) {
+                int sel = (int)SendMessageW(nu.blkList, LB_GETCURSEL, 0, 0);
+                if (sel >= 0 && sel < (int)g.chart.blocks.size()) { g.chart.curBlock = sel; NoiseSeekSec(g.chart.blocks[(size_t)sel].appearTime); }
+                return 0;
+            }
+        }
+        if (id >= NUI_EV_BASE && id < NUI_EV_BASE + 3 * NUI_EV_STRIDE) {
+            int rel = id - NUI_EV_BASE;
+            int t = rel / NUI_EV_STRIDE;
+            int sub = rel % NUI_EV_STRIDE;
+            if (sub == 0) {
+                if (code == LBN_SELCHANGE) { NoiseLoadEventFields(t); return 0; }
+                if (code == LBN_DBLCLK) { NoiseLoadEventFields(t); NoiseEvJump(t); return 0; }
+            }
+        }
+        if (code == BN_CLICKED) {
+            if (id == NUI_BLOCK_NEW) { NoiseNewBlock(); return 0; }
+            if (id == NUI_BLOCK_DUP) { NoiseDupBlock(); return 0; }
+            if (id == NUI_BLOCK_DEL) { NoiseDelBlock(); return 0; }
+            if (id == NUI_BLOCK_APPLY) { NoiseApplyBase(); return 0; }
+            if (id == NUI_BLOCK_CHK) {
+                nu.subOn = !nu.subOn;
+                if (nu.btnSub) {
+                    SetWindowTextW(nu.btnSub, nu.subOn ? L"反转噪域 isSubtract：开" : L"反转噪域 isSubtract：关");
+                    InvalidateRect(nu.btnSub, nullptr, TRUE);
+                }
+                return 0;
+            }
+            if (id >= NUI_BLOCK_JAPPEAR && id <= NUI_BLOCK_JDISAPPEAR) {
+                int bi = NoiseCurBlock();
+                if (bi < 0) return 0;
+                const BlockArea& a = g.chart.blocks[(size_t)bi];
+                double t = (id == NUI_BLOCK_JAPPEAR) ? a.appearTime : (id == NUI_BLOCK_JENABLE ? a.enableTime : (id == NUI_BLOCK_JDISABLE ? a.disableTime : a.disappearTime));
+                NoiseSeekSec(t);
+                return 0;
+            }
+            if (id >= NUI_BLOCK_SETAPPEAR && id <= NUI_BLOCK_SETDISAPPEAR) {
+                double cur = NoiseCurChartSec();
+                int fld = 4 + (id - NUI_BLOCK_SETAPPEAR);
+                NoiseSetBaseTimeField(fld, cur);
+                return 0;
+            }
+            if (id >= NUI_EV_BASE && id < NUI_EV_BASE + 3 * NUI_EV_STRIDE) {
+                int rel = id - NUI_EV_BASE;
+                int t = rel / NUI_EV_STRIDE;
+                int sub = rel % NUI_EV_STRIDE;
+                if (sub == 1) { NoiseEvAdd(t); return 0; }
+                if (sub == 2) { NoiseEvDup(t); return 0; }
+                if (sub == 3) { NoiseEvDel(t); return 0; }
+                if (sub == 4) { NoiseEvApply(t); return 0; }
+            }
+        }
+        break;
+    }
+    case WM_KEYDOWN: {
+        if ((GetKeyState(VK_CONTROL) & 0x8000) && wp == 'Z') { Undo(); return 0; }
+        if ((GetKeyState(VK_CONTROL) & 0x8000) && wp == 'Y') { Redo(); return 0; }
+        if (wp == VK_ESCAPE) { DestroyWindow(hwnd); return 0; }
+        break;
+    }
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        nu.wnd = nullptr;
+        nu.blkList = nullptr;
+        nu.btnSub = nullptr;
+        for (int i = 0; i < 8; i++) nu.edBase[i] = nullptr;
+        for (int t = 0; t < 3; t++) {
+            nu.evList[t] = nullptr;
+            nu.evSel[t] = -1;
+            for (int j = 0; j < 7; j++) nu.evEd[t][j] = nullptr;
+        }
+        if (nu.font) { DeleteObject(nu.font); nu.font = nullptr; }
+        if (nu.fontB) { DeleteObject(nu.fontB); nu.fontB = nullptr; }
+        if (g.hwnd) SetFocus(g.hwnd);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void CloseNoiseWindow() {
+    if (nu.wnd && IsWindow(nu.wnd)) DestroyWindow(nu.wnd);
+    nu.wnd = nullptr;
+}
+
+void CmdOpenNoiseDialog() {
+    if (g.activeBox) CommitBox();
+    if (nu.wnd && IsWindow(nu.wnd)) { ShowWindow(nu.wnd, SW_SHOW); SetForegroundWindow(nu.wnd); NoiseReloadAll(-1, nullptr); nu.syncedRev = g.chartRev; return; }
+    if (!nu.brBg) nu.brBg = CreateSolidBrush(NC_BG);
+    if (!nu.brEdit) nu.brEdit = CreateSolidBrush(NC_EDIT);
+    if (!nu.brList) nu.brList = CreateSolidBrush(NC_LIST);
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW wc;
+        memset(&wc, 0, sizeof(wc));
+        wc.cbSize = sizeof(wc);
+        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc = NoiseWndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, (LPCWSTR)(ULONG_PTR)IDC_ARROW);
+        wc.hbrBackground = nu.brBg;
+        wc.lpszClassName = L"PhiraEditorNoiseEventWnd";
+        RegisterClassExW(&wc);
+        registered = true;
+    }
+    nu.font = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                          OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                          DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+    nu.fontB = CreateFontW(-15, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                           DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+    int clientW = 1220, clientH = 654;
+    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+    RECT wr; wr.left = 0; wr.top = 0; wr.right = clientW; wr.bottom = clientH;
+    AdjustWindowRectEx(&wr, style, FALSE, WS_EX_TOOLWINDOW);
+    int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
+    int wx = 0, wy = 0;
+    if (g.hwnd) {
+        RECT mr; GetWindowRect(g.hwnd, &mr);
+        wx = mr.left + (mr.right - mr.left - ww) / 2;
+        wy = mr.top + (mr.bottom - mr.top - wh) / 2;
+    }
+    if (wx < 0) wx = 0;
+    if (wy < 0) wy = 0;
+    nu.wnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_DLGMODALFRAME, L"PhiraEditorNoiseEventWnd",
+                             L"噪域事件模块 — Phigros blockAreaList", style, wx, wy, ww, wh,
+                             g.hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!nu.wnd) {
+        if (nu.font) { DeleteObject(nu.font); nu.font = nullptr; }
+        if (nu.fontB) { DeleteObject(nu.fontB); nu.fontB = nullptr; }
+        return;
+    }
+    NoiseCreateControls(nu.wnd);
+    NoiseReloadAll(NoiseCurBlock(), nullptr);
+    nu.syncedRev = g.chartRev;
+    ShowWindow(nu.wnd, SW_SHOW);
+    UpdateWindow(nu.wnd);
+    SetForegroundWindow(nu.wnd);
+    if (nu.blkList) SetFocus(nu.blkList);
+}
+
 void CmdOpenMetaDialog() {
     if (g.activeBox) CommitBox();
     // v18：暂存封面 / 游玩背景选择；取消对话框时丢弃
@@ -2776,6 +4064,734 @@ void CmdOpenFitDialog() {
     OpenModal(M_FIT, L"曲线导出拟合精度（标准 chart.json）");
 }
 void CmdOpenHelp() { if (g.activeBox) CommitBox(); OpenModal(M_HELP, L"PhiraEditor 使用帮助"); }
+
+// ---------------------------------------------------------------- 关键帧（采音帧）列表
+// 做谱时可以用来对齐音符的音头帧；只在打开这个列表时才统一分析音频，平时不计算。
+static HFONT g_keyFont = nullptr;
+static HBRUSH g_keyBg = nullptr;
+static HBRUSH g_keyListBg = nullptr;
+
+static void JumpToKeyFrame(int idx) {
+    if (idx < 0 || idx >= (int)g.keyFrames.size()) return;
+    int f = g.keyFrames[(size_t)idx].frame;
+    if (f < 0) f = 0;
+    SetFrame(f, true);
+    Refresh();
+    if (g.hwnd) SetForegroundWindow(g.hwnd);
+}
+
+// 焦点在 ListBox 上时 Enter 不会冒泡到父窗口，子类化直接接住
+static WNDPROC g_keyListOldProc = nullptr;
+static LRESULT CALLBACK KeyListSubProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_KEYDOWN) {
+        if (wp == VK_RETURN) {
+            int sel = (int)SendMessageW(h, LB_GETCURSEL, 0, 0);
+            JumpToKeyFrame(sel);
+            return 0;
+        }
+        if (wp == VK_ESCAPE) { HWND p = GetParent(h); if (p) DestroyWindow(p); return 0; }
+    }
+    return CallWindowProcW(g_keyListOldProc, h, msg, wp, lp);
+}
+
+static LRESULT CALLBACK KeyFrameWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_SIZE: {
+        int W = LOWORD(lp), H = HIWORD(lp);
+        if (g.keyList) MoveWindow(g.keyList, 8, 8, W - 16, H - 16, TRUE);
+        return 0;
+    }
+    case WM_MEASUREITEM: {
+        MEASUREITEMSTRUCT* mis = (MEASUREITEMSTRUCT*)lp;
+        if (mis && mis->CtlID == 101) { mis->itemHeight = 24; return TRUE; }
+        break;
+    }
+    case WM_DRAWITEM: {
+        const DRAWITEMSTRUCT* dis = (const DRAWITEMSTRUCT*)lp;
+        if (dis && dis->CtlID == 101) {
+            HDC dc = dis->hDC;
+            RECT rr = dis->rcItem;
+            bool sel = (dis->itemState & ODS_SELECTED) != 0;
+            SetDCBrushColor(dc, sel ? RGB(36, 70, 110) : RGB(18, 24, 34));
+            FillRect(dc, &rr, (HBRUSH)GetStockObject(DC_BRUSH));
+            int idx = (int)dis->itemID;
+            if (idx >= 0 && idx < (int)g.keyFrames.size()) {
+                const KeyFrameInfo& k = g.keyFrames[(size_t)idx];
+                wchar_t buf[256];
+                float kp = 0.0f;
+                if (k.frame >= 0 && k.frame < (int)g.kfCache.prob.size()) kp = g.kfCache.prob[(size_t)k.frame];
+                swprintf(buf, 256, L"第 %d 个    帧 %d    强度 %.3f",
+                         idx + 1, k.frame, kp);
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, sel ? RGB(255, 255, 255) : RGB(220, 232, 244));
+                HFONT old = (HFONT)SelectObject(dc, g_keyFont ? g_keyFont : GetStockObject(DEFAULT_GUI_FONT));
+                RECT tr = rr; tr.left += 6; tr.right -= 4;
+                DrawTextW(dc, buf, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                SelectObject(dc, old);
+            }
+            return TRUE;
+        }
+        break;
+    }
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, RGB(200, 214, 230));
+        SetBkMode(dc, TRANSPARENT);
+        return (LRESULT)(g_keyBg ? g_keyBg : GetStockObject(BLACK_BRUSH));
+    }
+    case WM_CTLCOLORLISTBOX: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, RGB(220, 232, 244));
+        SetBkColor(dc, RGB(18, 24, 34));
+        return (LRESULT)(g_keyListBg ? g_keyListBg : GetStockObject(BLACK_BRUSH));
+    }
+    case WM_COMMAND: {
+        int id = LOWORD(wp), code = HIWORD(wp);
+        if (id == 101 && code == LBN_DBLCLK) {
+            int sel = g.keyList ? (int)SendMessageW(g.keyList, LB_GETCURSEL, 0, 0) : -1;
+            JumpToKeyFrame(sel);
+            return 0;
+        }
+        break;
+    }
+    case WM_KEYDOWN: {
+        if (wp == VK_RETURN) {
+            int sel = g.keyList ? (int)SendMessageW(g.keyList, LB_GETCURSEL, 0, 0) : -1;
+            JumpToKeyFrame(sel);
+            return 0;
+        }
+        if (wp == VK_ESCAPE) { DestroyWindow(hwnd); return 0; }
+        break;
+    }
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        g.keyWnd = nullptr;
+        g.keyList = nullptr;
+        if (g_keyFont) { DeleteObject(g_keyFont); g_keyFont = nullptr; }
+        if (g.hwnd) SetFocus(g.hwnd);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void CloseKeyFrameWindow() {
+    if (g.keyWnd) DestroyWindow(g.keyWnd);
+    g.keyWnd = nullptr; g.keyList = nullptr;
+}
+
+// ---- 关键帧后台分析 / 缓存：PEr 与 AAr 共用同一套后台线程与同一份结果 ----
+// v12 模型每个目标帧概率只取决于 [t-99, t+99] 的频谱，因此音频修改后：
+// 1) 重算每帧 256 频带 q；2) 与上次分析的 hash 比较，找出频谱变化的帧；
+// 3) 只重算变化帧及受其 ±99 帧影响的输出帧概率，其余沿用上次结果。
+static const float KF_THRESH = 0.495f;
+static const int KF_RADIUS = 99;
+
+static int KfCountFrames(int frameCount, int sampleRate) {
+    if (sampleRate <= 0 || frameCount <= 0) return 0;
+    long long n44 = (sampleRate == 44000) ? (long long)frameCount
+                                          : (long long)llround((double)frameCount * 44000.0 / (double)sampleRate);
+    int t = (int)((n44 + 43) / 44);
+    if (t < 1) t = 1;
+    return t;
+}
+
+static void KfFrameDims(int* T) {
+    *T = KfCountFrames(g.doc.audio.frameCount, g.doc.audio.sampleRate);
+}
+
+static float KfRmsDbAtEndFrameIn(const int16_t* pcm, int frameCount, int sampleRate, int channels, int frame) {
+    if (!pcm || frameCount <= 0 || sampleRate <= 0 || channels <= 0) return -120.0f;
+    long long total = (long long)frameCount * channels;
+    long long sr = sampleRate;
+    long long end = (long long)floor((double)(frame + 1) * sr / 1000.0);
+    long long start = end - (long long)floor(sr * 15.0 / 1000.0);
+    if (start < 0) start = 0;
+    if (end > (long long)frameCount) end = frameCount;
+    if (end <= start) return -120.0f;
+    double s = 0.0;
+    for (long long i = start; i < end; i++) {
+        double m = 0.0;
+        for (int c = 0; c < channels; c++) m += pcm[i * channels + c];
+        m /= (channels * 32768.0);
+        s += m * m;
+    }
+    double r = sqrt(s / (double)(end - start));
+    if (r < 1e-6) r = 1e-6;
+    float db = (float)(20.0 * log10(r));
+    if (db < -120.0f) db = -120.0f;
+    if (db > 0.0f) db = 0.0f;
+    return db;
+}
+
+static std::vector<KeyFrameInfo> KfBuildEventsFromProb(const std::vector<float>& prob, int T,
+                                                       const int16_t* pcm, int frameCount,
+                                                       int sampleRate, int channels) {
+    std::vector<KeyFrameInfo> events;
+    if (T <= 0 || (int)prob.size() < T) return events;
+    int i = 0;
+    while (i < T) {
+        if (prob[(size_t)i] > KF_THRESH) {
+            int j = i, best = i;
+            float bp = prob[(size_t)i];
+            while (j < T && prob[(size_t)j] > KF_THRESH) {
+                if (prob[(size_t)j] > bp) { bp = prob[(size_t)j]; best = j; }
+                j++;
+            }
+            KeyFrameInfo k;
+            k.frame = best;
+            k.timeSec = best / 1000.0;
+            k.db = KfRmsDbAtEndFrameIn(pcm, frameCount, sampleRate, channels, best);
+            float prev = KfRmsDbAtEndFrameIn(pcm, frameCount, sampleRate, channels, best - 15);
+            float jd = k.db - prev;
+            if (jd < 0.0f) jd = 0.0f;
+            k.jumpDb = jd;
+            events.push_back(k);
+            i = j;
+        } else {
+            i++;
+        }
+    }
+    return events;
+}
+
+struct KfProgressCtx {
+    KeyFrameJob* j;
+    int lo, hi;
+};
+
+static void __cdecl KfProgressScaled(int done, int total, void* user) {
+    KfProgressCtx* ctx = (KfProgressCtx*)user;
+    if (!ctx || !ctx->j) return;
+    int v = (total > 0) ? (int)((long long)done * (ctx->hi - ctx->lo) / total + ctx->lo) : ctx->hi;
+    if (v < ctx->lo) v = ctx->lo;
+    if (v > ctx->hi) v = ctx->hi;
+    InterlockedExchange(&ctx->j->progress, v);
+}
+
+// 每个 1ms PCM 帧（原采样率下的对应样本区间）的内容哈希：只用来判断“哪一帧被改过”，
+// 比 FFT 快得多；AAr 删除/添加一个分量通常只会改变当前这一帧的 PCM。
+static uint64_t KfHashPcmMsFrame(const int16_t* pcm, int frameCount, int channels, int T, int t) {
+    uint64_t h = 1469598103934665603ULL;
+    if (!pcm || frameCount <= 0 || channels <= 0 || T <= 0 || t < 0 || t >= T) return h;
+    long long a = (long long)t * frameCount / T;
+    long long b = (long long)(t + 1) * frameCount / T;
+    if (b <= a) b = a + 1;
+    if (a > frameCount) a = frameCount;
+    if (b > frameCount) b = frameCount;
+    size_t i0 = (size_t)a * (size_t)channels;
+    size_t i1 = (size_t)b * (size_t)channels;
+    for (size_t i = i0; i < i1; i++) {
+        h ^= (uint64_t)(uint16_t)pcm[i];
+        h *= 1099511628211ULL;
+    }
+    h ^= (uint64_t)(i1 - i0);
+    h *= 1099511628211ULL;
+    return h;
+}
+
+static DWORD WINAPI KfWorkerThread(LPVOID param) {
+    KeyFrameJob* j = (KeyFrameJob*)param;
+    KfBandsFn bandsFn = LoadKeyFrameBands();
+    KfProbsMaskFn maskFn = LoadKeyFrameProbsMask();
+    int T = j->T;
+    if (!bandsFn || !maskFn || T <= 0 || j->pcm.empty() ||
+        j->frameCount <= 0 || j->sampleRate <= 0 || j->channels <= 0) {
+        InterlockedExchange(&j->done, -1);
+        if (j->notifyWnd) PostMessageW(j->notifyWnd, WM_APP_KEYFRAME_DONE, 0, 0);
+        return 0;
+    }
+
+    int baseN = (int)j->prevHash.size();
+    if ((int)j->prevProb.size() < baseN) baseN = (int)j->prevProb.size();
+    if (baseN > T) baseN = T;
+    bool haveQ = (baseN > 0 && (int)j->prevQ.size() == baseN * 256 &&
+                  (int)j->prevPcmHash.size() == baseN);
+    if (!haveQ) baseN = 0;
+
+    std::vector<uint8_t> q((size_t)T * 256u, 0);
+    std::vector<unsigned long long> nh((size_t)T, 0);
+    std::vector<unsigned long long> ph((size_t)T, 0);
+    std::vector<uint8_t> mask((size_t)T, 0);
+    std::vector<float> probs((size_t)T, 0.0f);
+
+    // 0) 逐 1ms 帧 PCM 哈希（很快），确定这次到底改了哪几帧
+    for (int t = 0; t < T; t++)
+        ph[(size_t)t] = KfHashPcmMsFrame(&j->pcm[0], j->frameCount, j->channels, T, t);
+    InterlockedExchange(&j->progress, 10);
+
+    if (baseN > 0) {
+        memcpy(&q[0], &j->prevQ[0], (size_t)baseN * 256u);
+        for (int t = 0; t < baseN; t++) nh[(size_t)t] = j->prevHash[(size_t)t];
+        for (int t = 0; t < baseN; t++) probs[(size_t)t] = j->prevProb[(size_t)t];
+
+        bool anyChanged = false;
+        std::vector<uint8_t> qDirty((size_t)T, 0);
+        for (int t = 0; t < T; t++) {
+            bool changed = (t >= baseN) || (ph[(size_t)t] != j->prevPcmHash[(size_t)t]);
+            if (!changed) continue;
+            anyChanged = true;
+            mask[(size_t)t] = 1;          // 只重算被改动的那一帧目标概率，不做 ±99 邻域扩散
+            int a = t - 5; if (a < 0) a = 0;
+            for (int k = a; k <= t; k++) qDirty[(size_t)k] = 1; // 短窗 256 点会覆盖前面数帧的 q
+        }
+        if (!anyChanged) {
+            j->newQ.swap(q);
+            j->newHash.swap(nh);
+            j->newPcmHash.swap(ph);
+            j->probs.swap(probs);
+            j->noChange = true;
+            InterlockedExchange(&j->progress, 1000);
+            InterlockedExchange(&j->done, 1);
+            if (j->notifyWnd) PostMessageW(j->notifyWnd, WM_APP_KEYFRAME_DONE, 0, 0);
+            return 0;
+        }
+
+        // 只对受改动 PCM 影响的 q 行重算频带；其余 q 行直接复用上次缓存
+        int totalRows = 0;
+        for (int t = 0; t < T; t++) if (qDirty[(size_t)t]) totalRows++;
+        int doneRows = 0;
+        int t = 0;
+        while (t < T) {
+            if (!qDirty[(size_t)t]) { t++; continue; }
+            int a = t, b = t;
+            while (b + 1 < T) {
+                if (qDirty[(size_t)(b + 1)]) { b++; continue; }
+                // 小间隔合并成一次调用，减少 kf_bands 的整曲预处理开销
+                int gapEnd = b + 1;
+                while (gapEnd < T && gapEnd <= b + 16 && !qDirty[(size_t)gapEnd]) gapEnd++;
+                if (gapEnd < T && gapEnd <= b + 16 && qDirty[(size_t)gapEnd]) { b = gapEnd; continue; }
+                break;
+            }
+            KfProgressCtx cbq = { j, 10 + (totalRows > 0 ? (int)((long long)doneRows * 140 / totalRows) : 0), 150 };
+            int rq = bandsFn(&j->pcm[0], j->frameCount, j->sampleRate, j->channels,
+                             a, b + 1, &q[(size_t)a * 256u], KfProgressScaled, &cbq, &j->cancel);
+            if (rq != 0) {
+                InterlockedExchange(&j->done, rq == -2 ? -2 : -1);
+                if (j->notifyWnd) PostMessageW(j->notifyWnd, WM_APP_KEYFRAME_DONE, 0, 0);
+                return 0;
+            }
+            doneRows += (b - a + 1);
+            t = b + 1;
+        }
+        for (int k = 0; k < T; k++) {
+            if (qDirty[(size_t)k]) nh[(size_t)k] = KfHashRow(&q[(size_t)k * 256u], 256);
+            else if (k >= baseN) nh[(size_t)k] = KfHashRow(&q[(size_t)k * 256u], 256);
+        }
+    } else {
+        // 首次分析（没有上次缓存）：全量算频带；频带很快，只占进度 ~1%~12%
+        KfProgressCtx cb1 = { j, 10, 120 };
+        int r = bandsFn(&j->pcm[0], j->frameCount, j->sampleRate, j->channels,
+                        0, T, &q[0], KfProgressScaled, &cb1, &j->cancel);
+        if (r != 0) {
+            InterlockedExchange(&j->done, r == -2 ? -2 : -1);
+            if (j->notifyWnd) PostMessageW(j->notifyWnd, WM_APP_KEYFRAME_DONE, 0, 0);
+            return 0;
+        }
+        for (int k = 0; k < T; k++) {
+            nh[(size_t)k] = KfHashRow(&q[(size_t)k * 256u], 256);
+            mask[(size_t)k] = 1;
+        }
+    }
+    if (j->cancel) {
+        InterlockedExchange(&j->done, -2);
+        if (j->notifyWnd) PostMessageW(j->notifyWnd, WM_APP_KEYFRAME_DONE, 0, 0);
+        return 0;
+    }
+
+    // 只重算 mask 里的目标帧（占比很小；未改动帧保留上次概率）
+    // 模型推理是最慢阶段，占进度 12%~100%，避免进度条在 2/3 处突然变慢
+    int lo = (baseN > 0) ? 150 : 120;
+    KfProgressCtx cb2 = { j, lo, 1000 };
+    int r = maskFn(&q[0], T, &mask[0], &probs[0], KfProgressScaled, &cb2, &j->cancel);
+    j->newQ.swap(q);
+    j->newHash.swap(nh);
+    j->newPcmHash.swap(ph);
+    j->probs.swap(probs);
+    InterlockedExchange(&j->done, r == 0 ? 1 : (r == -2 ? -2 : -1));
+    if (j->notifyWnd) PostMessageW(j->notifyWnd, WM_APP_KEYFRAME_DONE, 0, 0);
+    return 0;
+}
+
+void StopKeyFrameJob() {
+    KeyFrameJob& j = g.kfJob;
+    if (j.thread) {
+        InterlockedExchange(&j.cancel, 1);
+        WaitForSingleObject(j.thread, INFINITE);
+        CloseHandle(j.thread);
+        j.thread = nullptr;
+    }
+    InterlockedExchange(&j.done, 0);
+    InterlockedExchange(&j.progress, 0);
+    InterlockedExchange(&j.cancel, 0);
+    j.fromAar = false;
+    j.noChange = false;
+    j.T = 0;
+    j.pcm.clear();
+    j.prevHash.clear();
+    j.prevProb.clear();
+    j.prevQ.clear();
+    j.prevPcmHash.clear();
+    j.newHash.clear();
+    j.newQ.clear();
+    j.newPcmHash.clear();
+    j.probs.clear();
+    j.events.clear();
+}
+
+static bool StartKeyFrameJobEx(bool fromAar, const int16_t* pcm, int frameCount, int sampleRate, int channels,
+                               int T, const unsigned long long* prevHash, int hashCount,
+                               const float* prevProb, int probCount,
+                               const uint8_t* prevQ, int qRowCount,
+                               const unsigned long long* prevPcmHash, int pcmHashCount,
+                               unsigned long long fpA, unsigned long long fpB) {
+    if (!pcm || frameCount <= 0 || sampleRate <= 0 || channels <= 0 || T <= 0) return false;
+    StopKeyFrameJob();
+    KeyFrameJob& j = g.kfJob;
+    j.fromAar = fromAar;
+    j.noChange = false;
+    j.T = T;
+    j.sampleRate = sampleRate;
+    j.channels = channels;
+    j.frameCount = frameCount;
+    size_t totalSamples = (size_t)frameCount * (size_t)channels;
+    j.pcm.assign(pcm, pcm + totalSamples);
+    j.prevHash.clear(); j.prevProb.clear(); j.prevQ.clear(); j.prevPcmHash.clear();
+    int baseN = hashCount < probCount ? hashCount : probCount;
+    if (baseN > T) baseN = T;
+    if (prevHash && prevProb && baseN > 0) {
+        j.prevHash.assign(prevHash, prevHash + baseN);
+        j.prevProb.assign(prevProb, prevProb + baseN);
+    } else {
+        baseN = 0;
+    }
+    if (baseN > 0 && prevQ && qRowCount >= baseN && prevPcmHash && pcmHashCount >= baseN) {
+        j.prevQ.assign(prevQ, prevQ + (size_t)baseN * 256u);
+        j.prevPcmHash.assign(prevPcmHash, prevPcmHash + baseN);
+    }
+    j.newHash.clear(); j.newQ.clear(); j.newPcmHash.clear(); j.probs.clear(); j.events.clear();
+    j.audioFpA = fpA; j.audioFpB = fpB;
+    j.notifyWnd = g.hwnd;
+    InterlockedExchange(&j.progress, 0);
+    InterlockedExchange(&j.cancel, 0);
+    InterlockedExchange(&j.done, 0);
+    g.kfBusy = true;
+    g.kfProgress = 0.0f;
+    j.thread = CreateThread(nullptr, 0, KfWorkerThread, &j, 0, nullptr);
+    if (!j.thread) {
+        g.kfBusy = false;
+        Notice(L"无法创建关键帧分析线程", 4000);
+        return false;
+    }
+    Refresh();
+    return true;
+}
+
+static bool StartKeyFrameJobPEr() {
+    if (!g.doc.hasAudio || !g.doc.audio.pcm || g.doc.audio.frameCount <= 0 ||
+        g.doc.audio.sampleRate <= 0 || g.doc.audio.channels <= 0) return false;
+    int T = KfCountFrames(g.doc.audio.frameCount, g.doc.audio.sampleRate);
+    if (T <= 0) return false;
+    const KeyFrameCache& c = g.kfCache;
+    int baseN = 0;
+    if (c.valid && c.T > 0 && !c.hash.empty() && c.hash.size() == c.prob.size()) {
+        baseN = (int)c.hash.size(); if (baseN > T) baseN = T;
+    }
+    bool haveQ = (baseN > 0 && (int)c.q.size() >= baseN * 256 && (int)c.pcmHash.size() >= baseN);
+    return StartKeyFrameJobEx(false, g.doc.audio.pcm, g.doc.audio.frameCount,
+                              g.doc.audio.sampleRate, g.doc.audio.channels, T,
+                              baseN > 0 ? &c.hash[0] : nullptr, baseN,
+                              baseN > 0 ? &c.prob[0] : nullptr, baseN,
+                              haveQ ? &c.q[0] : nullptr, haveQ ? baseN : 0,
+                              haveQ ? &c.pcmHash[0] : nullptr, haveQ ? baseN : 0,
+                              g.audioFpA, g.audioFpB);
+}
+
+// AAr 的“分析关键帧”请求：拷贝 AAr 当前 PCM 与上次频谱基准，交给 PEr 的统一后台线程分析
+void OnAarKeyFrameAnalyzeRequest(const KfAnalyzeRequest* req) {
+    if (!req || !req->pcm || req->frameCount <= 0 || req->sampleRate <= 0 || req->channels <= 0) return;
+    // 如果最近一次音频修改发生在 PEr 侧，则 AAr 请求也以 PEr 当前 PCM 为准（最新修改优先）
+    if (g.kfPErAudioDirty && g.doc.hasAudio && g.doc.audio.pcm && g.doc.audio.frameCount > 0) {
+        if (!StartKeyFrameJobPEr() && !g.kfBusy) PushKeyFramesToAar();
+        return;
+    }
+    int T = req->T > 0 ? req->T : KfCountFrames(req->frameCount, req->sampleRate);
+    if (T <= 0) return;
+    g.kfPErAudioDirty = false;
+    int baseN = (req->prevHash && req->prevProb) ? (req->hashCount < req->probCount ? req->hashCount : req->probCount) : 0;
+    if (baseN > T) baseN = T;
+    // 只有 PEr 缓存与 AAr 传来的上次频谱基准一致时，才把缓存的 q / PCM 帧哈希交给后台线程做增量；
+    // 允许末尾差 1 帧（44.1k 与 44k 重采样边界），公共前缀仍可复用。
+    bool qMatch = false;
+    const KeyFrameCache& c = g.kfCache;
+    if (baseN > 0 && c.valid && c.T > 0 &&
+        (int)c.hash.size() >= baseN && (int)c.prob.size() >= baseN &&
+        (int)c.q.size() >= baseN * 256 && (int)c.pcmHash.size() >= baseN) {
+        qMatch = (memcmp(&c.hash[0], req->prevHash, (size_t)baseN * sizeof(unsigned long long)) == 0 &&
+                  memcmp(&c.prob[0], req->prevProb, (size_t)baseN * sizeof(float)) == 0);
+    }
+    bool ok = StartKeyFrameJobEx(true, req->pcm, req->frameCount, req->sampleRate, req->channels, T,
+                                 req->prevHash, baseN, req->prevProb, baseN,
+                                 qMatch ? &c.q[0] : nullptr, qMatch ? baseN : 0,
+                                 qMatch ? &c.pcmHash[0] : nullptr, qMatch ? baseN : 0,
+                                 req->fpA, req->fpB);
+    if (!ok && !g.kfBusy) {
+        // 启动失败：把当前缓存状态回给 AAr，清掉它的等待提示
+        PushKeyFramesToAar();
+    }
+}
+
+void OnKeyFrameJobDone() {
+    KeyFrameJob& j = g.kfJob;
+    LONG d = InterlockedCompareExchange(&j.done, 0, 0);
+    if (d == 0) return;
+    if (j.thread) { CloseHandle(j.thread); j.thread = nullptr; }
+    g.kfBusy = false;
+    g.kfProgress = 1.0f;
+    bool fpOk = j.fromAar || (j.audioFpA == g.audioFpA && j.audioFpB == g.audioFpB);
+    if (d == 1 && fpOk) {
+        int T = j.T;
+        const int16_t* pcmPtr = j.pcm.empty() ? nullptr : &j.pcm[0];
+        std::vector<KeyFrameInfo> events = KfBuildEventsFromProb(j.probs, T, pcmPtr,
+                                                                 j.frameCount, j.sampleRate, j.channels);
+        KeyFrameCache& c = g.kfCache;
+        c.valid = true;
+        c.T = T;
+        c.hash = j.newHash;
+        c.prob = j.probs;
+        c.q.swap(j.newQ);
+        c.pcmHash.swap(j.newPcmHash);
+        c.events = events;
+        c.fpA = g.audioFpA; c.fpB = g.audioFpB;
+        g.keyFrames = events;
+        g.kfSharedDirty = false;
+        g.kfPErAudioDirty = false;
+        g.kfDirtyF0 = g.kfDirtyF1 = -1;
+        PushKeyFrameResultToAar(events, c.hash, c.prob, T, true, false);
+        if (g.keyList) {
+            extern void KfRefillListWindow();
+            KfRefillListWindow();
+        }
+        if (g.kfWantedList) {
+            g.kfWantedList = false;
+            CmdOpenKeyFrames();
+        }
+    } else if (d == 1 && !fpOk) {
+        // PEr 音频在后台分析期间又改过：保留旧显示并标脏，等用户点“分析关键帧*”
+        g.kfSharedDirty = true;
+        NotifyAarKeyFramesDirty();
+        g.kfWantedList = false;
+        Notice(L"分析期间音频发生了变化，已标记为待重新分析（点“分析关键帧*”）", 5000);
+    } else if (d == -1) {
+        g.kfWantedList = false;
+        if (j.fromAar) PushKeyFramesToAar();   // 让 AAr 退出等待状态
+        Notice(L"关键帧分析失败：缺少 keyframe_core.dll 或内存不足", 6000);
+    } else {
+        g.kfWantedList = false;
+        if (j.fromAar) PushKeyFramesToAar();
+    }
+    j.pcm.clear();
+    j.prevHash.clear();
+    j.prevProb.clear();
+    j.newHash.clear();
+    j.newQ.clear();
+    j.newPcmHash.clear();
+    j.probs.clear();
+    j.events.clear();
+    j.fromAar = false;
+    j.noChange = false;
+    Refresh();
+    if (g.keyWnd) InvalidateRect(g.keyWnd, nullptr, TRUE);
+}
+
+bool KeyFramesNeedAnalysis() {
+    if (!g.doc.hasAudio || !g.doc.audio.pcm || g.doc.audio.frameCount <= 0) return false;
+    int T = KfCountFrames(g.doc.audio.frameCount, g.doc.audio.sampleRate);
+    if (T <= 0) return false;
+    if (!g.kfCache.valid || g.kfCache.T != T) return true;
+    if (g.kfSharedDirty) return true;
+    return false;
+}
+
+// 关键帧列表与“显示关键帧”共用：有显示缓存直接复用（即使已标脏也显示旧结果）；
+// 从未分析过才自动启动一次后台分析
+void EnsureKeyFrames() {
+    if (!g.doc.hasAudio || !g.doc.audio.pcm || g.doc.audio.frameCount <= 0) {
+        StopKeyFrameJob();
+        g.kfBusy = false;
+        g.kfCache.Clear();
+        g.keyFrames.clear();
+        g.kfSharedDirty = false;
+        PushKeyFramesToAar();
+        g.kfDirtyF0 = g.kfDirtyF1 = -1;
+        return;
+    }
+    if (g.kfBusy) return;
+    int T = 0;
+    KfFrameDims(&T);
+    if (g.kfCache.valid && g.kfCache.T == T) {
+        g.keyFrames = g.kfCache.events;
+        if (g.keyList) { extern void KfRefillListWindow(); KfRefillListWindow(); }
+        return;
+    }
+    StartKeyFrameJobPEr();
+}
+
+// 顶栏“分析关键帧”：只分析与上次频谱基准不同的帧
+void CmdAnalyzeKeyFrames() {
+    if (g.activeBox) CommitBox();
+    if (g.loading) { Notice(L"音频还在后台加载，等加载完成后再分析关键帧", 4000); return; }
+    if (!g.doc.hasAudio || !g.doc.audio.pcm || g.doc.audio.frameCount <= 0) {
+        Notice(L"当前没有导入音频，无法分析关键帧", 4000);
+        return;
+    }
+    if (g.kfBusy) { Notice(L"正在后台分析关键帧…", 2500); return; }
+    if (!KeyFramesNeedAnalysis()) {
+        Notice(L"频谱没有变化，无需重新分析", 2500);
+        return;
+    }
+    StartKeyFrameJobPEr();
+}
+
+void OnAudioPcmRangeChanged(int f0, int f1) {
+    if (!g.doc.hasAudio || !g.doc.audio.pcm) return;
+    if (f0 > f1) { int t = f0; f0 = f1; f1 = t; }
+    if (f0 < 0) f0 = 0;
+    // 音频已修改：取消正在跑的分析，保留已显示的关键帧，只把共享结果标脏。
+    // 用户点“分析关键帧*”时再按频谱差异做增量分析（不再自动重复分析）。
+    StopKeyFrameJob();
+    g.kfBusy = false;
+    g.kfProgress = 0.0f;
+    g.kfSharedDirty = true;
+    g.kfPErAudioDirty = true;
+    g.kfDirtyF0 = f0;
+    g.kfDirtyF1 = f1;
+    NotifyAarKeyFramesDirty();
+    Refresh();
+    if (g.keyWnd) InvalidateRect(g.keyWnd, nullptr, TRUE);
+}
+
+void ToggleShowKeyFrames() {
+    if (g.showKeyFrames) {
+        g.showKeyFrames = false;
+        Refresh();
+        return;
+    }
+    if (g.loading) {
+        Notice(L"音频还在后台加载，等加载完成后再显示关键帧", 4000);
+        return;
+    }
+    if (!g.doc.hasAudio || !g.doc.audio.pcm || g.doc.audio.frameCount <= 0) {
+        Notice(L"当前没有导入音频，无法显示关键帧", 4000);
+        return;
+    }
+    g.showKeyFrames = true;
+    EnsureKeyFrames();   // 缓存命中立即显示；从未分析则后台分析并显示加载提示
+    Refresh();
+}
+
+void KfRefillListWindow() {
+    if (!g.keyList) return;
+    // 虚拟列表：O(1) 更新条数，不为每个关键帧创建/销毁 Win32 字符串项；
+    // 绘制由 WM_DRAWITEM 按可见行即时取文本，播放时滚动不再卡。
+    SendMessageW(g.keyList, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(g.keyList, LB_RESETCONTENT, 0, 0);
+    SendMessageW(g.keyList, LB_SETCOUNT, (WPARAM)g.keyFrames.size(), 0);
+    int cur = g.frame;
+    int top = 0;
+    for (size_t i = 0; i < g.keyFrames.size(); i++) {
+        if (g.keyFrames[i].frame >= cur) { top = (i > 0) ? (int)i - 1 : 0; break; }
+        top = (int)i;
+    }
+    if (top > (int)g.keyFrames.size() - 1) top = (int)g.keyFrames.size() - 1;
+    if (top < 0) top = 0;
+    if (!g.keyFrames.empty()) SendMessageW(g.keyList, LB_SETTOPINDEX, top, 0);
+    SendMessageW(g.keyList, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(g.keyList, nullptr, FALSE);
+}
+
+void CmdOpenKeyFrames() {
+    if (g.activeBox) CommitBox();
+    if (g.keyWnd) { SetForegroundWindow(g.keyWnd); return; }
+    if (g.loading) {
+        MessageBoxW(g.hwnd, L"音频还在后台加载，等加载完成后再打开关键帧列表。", L"关键帧（采音帧）", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    if (!g.doc.hasAudio || !g.doc.audio.pcm || g.doc.audio.frameCount <= 0) {
+        MessageBoxW(g.hwnd, L"当前没有导入音频：请先点顶栏“导入音频”，再查看关键帧（采音帧）。", L"关键帧（采音帧）", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    // 有显示缓存立即打开（即使已标脏也显示旧结果，按钮 * 提示可重新分析）；
+    // 从未分析过才启动后台分析，完成后自动弹出列表
+    {
+        int T = 0;
+        KfFrameDims(&T);
+        if (g.kfBusy) { g.kfWantedList = true; Refresh(); return; }
+        bool haveDisplay = g.kfCache.valid && g.kfCache.T == T;
+        if (!haveDisplay) {
+            g.kfWantedList = true;
+            EnsureKeyFrames();
+            Refresh();
+            return;
+        }
+        g.keyFrames = g.kfCache.events;
+    }
+
+    static bool registered = false;
+    if (!g_keyBg) g_keyBg = CreateSolidBrush(RGB(20, 26, 36));
+    if (!g_keyListBg) g_keyListBg = CreateSolidBrush(RGB(18, 24, 34));
+    if (!registered) {
+        WNDCLASSEXW wc;
+        memset(&wc, 0, sizeof(wc));
+        wc.cbSize = sizeof(wc);
+        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc = KeyFrameWndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, (LPCWSTR)(ULONG_PTR)IDC_ARROW);
+        wc.hbrBackground = g_keyBg;
+        wc.lpszClassName = L"PhiraEditorKeyFrameWnd";
+        RegisterClassExW(&wc);
+        registered = true;
+    }
+    int clientW = 410, clientH = 520;
+    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME;
+    RECT wr; wr.left = 0; wr.top = 0; wr.right = clientW; wr.bottom = clientH;
+    AdjustWindowRectEx(&wr, style, FALSE, WS_EX_TOOLWINDOW | WS_EX_DLGMODALFRAME);
+    int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
+    int wx = 0, wy = 0;
+    if (g.hwnd) {
+        RECT mr; GetWindowRect(g.hwnd, &mr);
+        wx = mr.right - ww - 40;
+        wy = mr.top + 80;
+    }
+    if (wx < 0) wx = 0;
+    if (wy < 0) wy = 0;
+    g.keyWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_DLGMODALFRAME, L"PhiraEditorKeyFrameWnd",
+                               L"关键帧（采音帧）", style, wx, wy, ww, wh, g.hwnd, nullptr,
+                               GetModuleHandleW(nullptr), nullptr);
+    if (!g.keyWnd) return;
+    if (!g_keyFont) {
+        g_keyFont = CreateFontW(-16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+    }
+    g.keyList = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
+                                WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT |
+                                    LBS_OWNERDRAWFIXED | LBS_NODATA,
+                                8, 8, clientW - 16, clientH - 16, g.keyWnd, (HMENU)101,
+                                GetModuleHandleW(nullptr), nullptr);
+    g_keyListOldProc = (WNDPROC)SetWindowLongPtrW(g.keyList, GWLP_WNDPROC, (LONG_PTR)KeyListSubProc);
+    SendMessageW(g.keyList, WM_SETFONT, (WPARAM)g_keyFont, TRUE);
+    SendMessageW(g.keyList, LB_SETITEMHEIGHT, 0, (LPARAM)24);
+
+    KfRefillListWindow();
+
+    ShowWindow(g.keyWnd, SW_SHOW);
+    UpdateWindow(g.keyWnd);
+    SetForegroundWindow(g.keyWnd);
+    SetFocus(g.keyList);
+}
 
 // ---------------------------------------------------------------- 模态框按钮
 static void BpmCommitFields() {
@@ -2938,6 +4954,19 @@ void ModalDelete() {
     } else if (g.modal == M_EVENT_EDIT) {
         ModalCancel();
         DeleteSelection();
+    } else if (g.modal == M_BLOCK) {
+        int idx = FieldI(0, 0);
+        if (idx >= 1 && idx <= (int)g.chart.blocks.size()) {
+            PushUndo(L"删除噪域");
+            g.chart.blocks.erase(g.chart.blocks.begin() + (idx - 1));
+            if (g.chart.curBlock >= (int)g.chart.blocks.size()) g.chart.curBlock = (int)g.chart.blocks.size() - 1;
+            if (g.chart.curBlock < 0) g.chart.curBlock = 0;
+            FpRecomputeAll();
+            MarkChartChanged();
+            Notice(WFormat(L"已删除噪域 #%d", idx));
+        }
+        g.modal = M_NONE; g.activeBox = 0;
+        Refresh();
     }
 }
 
@@ -3000,7 +5029,7 @@ void ModalSubmit() {
             int f1 = FieldI(1, f0);
             if (f0 < 0) f0 = 0;
             int maxF = MaxFrame();
-            if (maxF > 0 && f0 > maxF) f0 = maxF;
+            if (g.doc.hasAudio && maxF > 0 && f0 > maxF) f0 = maxF;
             int type = g.noteTypeSel + 1;
             double b0 = BeatOfFrame(f0);
             Note n;
@@ -3147,6 +5176,49 @@ void ModalSubmit() {
             Notice(WFormat(L"已修改 %s 事件：帧 %d → %d", TrackName(newTrack), f0, f1));
             break;
         }
+        case M_BLOCK: {
+            int nb = (int)g.chart.blocks.size();
+            int idx = FieldI(0, 0);
+            if (idx < 0) idx = 0;
+            bool isNew = !(idx >= 1 && idx <= nb);
+            BlockArea a;
+            if (!isNew) a = g.chart.blocks[(size_t)(idx - 1)];
+            a.x1 = FieldD(1, a.x1);
+            a.y1 = FieldD(2, a.y1);
+            a.x2 = FieldD(3, a.x2);
+            a.y2 = FieldD(4, a.y2);
+            if (a.x1 > a.x2) { double t = a.x1; a.x1 = a.x2; a.x2 = t; }
+            if (a.y1 > a.y2) { double t = a.y1; a.y1 = a.y2; a.y2 = t; }
+            if (a.x1 < 0) a.x1 = 0; if (a.x2 > 1) a.x2 = 1;
+            if (a.y1 < 0) a.y1 = 0; if (a.y2 > 1) a.y2 = 1;
+            if (a.x2 - a.x1 < 1e-4 || a.y2 - a.y1 < 1e-4) {
+                Notice(L"噪域矩形宽高必须大于 0（左下/右上坐标不能重合）", 4000);
+                Refresh();
+                return;
+            }
+            a.appearTime = FieldD(5, a.appearTime);
+            a.enableTime = FieldD(6, a.enableTime);
+            a.disableTime = FieldD(7, a.disableTime);
+            a.disappearTime = FieldD(8, a.disappearTime);
+            if (a.appearTime < 0) a.appearTime = 0;
+            if (a.enableTime < a.appearTime) a.enableTime = a.appearTime;
+            if (a.disableTime < a.enableTime) a.disableTime = a.enableTime;
+            if (a.disappearTime < a.disableTime) a.disappearTime = a.disableTime;
+            a.isSubtract = FieldI(9, 0) ? true : false;
+            PushUndo(isNew ? L"新建噪域" : L"修改噪域");
+            if (isNew) {
+                g.chart.blocks.push_back(a);
+                g.chart.curBlock = (int)g.chart.blocks.size() - 1;
+            } else {
+                g.chart.blocks[(size_t)(idx - 1)] = a;
+                g.chart.curBlock = idx - 1;
+            }
+            FpRecomputeAll();
+            g.modal = M_NONE; g.activeBox = 0;
+            MarkChartChanged();
+            Notice(isNew ? L"已新建噪域（blockAreaList）" : L"已修改噪域");
+            break;
+        }
         case M_LINE: {
             PushUndo(L"修改判定线属性");
             Line& L = g.chart.CurLine();
@@ -3202,21 +5274,27 @@ void ModalSubmit() {
             if (maxF > 0 && f1 > maxF) f1 = maxF;
             if (f1 < f0) f1 = f0;
             double db = FieldD(2, 3.0);
-            if (db > 24.0) db = 24.0;
-            if (db < -60.0) db = -60.0;
-            if (fabs(db) < 1e-9) {
-                Notice(L"响度变化为 0 dB，没有修改；请输入非 0 的 dB 值");
+            if (!std::isfinite(db) || fabs(db) < 1e-9) {
+                Notice(L"响度变化为 0 dB 或不是有效数字，没有修改；请输入非 0 的 dB 值");
                 Refresh();
                 return;
             }
+            std::wstring dbs;
+            {
+                wchar_t dbBuf[64];
+                if (fabs(db) < 1e5) _snwprintf(dbBuf, 63, L"%+.1f", db);
+                else _snwprintf(dbBuf, 63, L"%+.4g", db);
+                dbBuf[63] = 0;
+                dbs = dbBuf;
+            }
             std::wstring label;
-            if (f0 == 0 && maxF > 0 && f1 == maxF) label = WFormat(L"改变响度 %+.1f dB（全曲）", db);
-            else if (f0 == f1) label = WFormat(L"改变响度 %+.1f dB（帧 %d）", db, f0);
-            else label = WFormat(L"改变响度 %+.1f dB（帧 %d–%d）", db, f0, f1);
+            if (f0 == 0 && maxF > 0 && f1 == maxF) label = WFormat(L"改变响度 %s dB（全曲）", dbs.c_str());
+            else if (f0 == f1) label = WFormat(L"改变响度 %s dB（帧 %d）", dbs.c_str(), f0);
+            else label = WFormat(L"改变响度 %s dB（帧 %d–%d）", dbs.c_str(), f0, f1);
+            g.modal = M_NONE; g.activeBox = 0; g.fields.clear(); g.mbtns.clear();
             if (!ApplyLoudnessDelta(f0, f1, db, label)) { Refresh(); return; }
-            g.modal = M_NONE; g.activeBox = 0;
             g.frame = f0; SyncFrameText();
-            Notice(WFormat(L"已改变响度 %+.1f dB：帧 %d–%d", db, f0, f1), 3000);
+            Notice(WFormat(L"已改变响度 %s dB：帧 %d–%d", dbs.c_str(), f0, f1), 3000);
             break;
         }
         case M_HITVOL: {
@@ -3557,12 +5635,48 @@ void OnChar(wchar_t ch) {
 }
 
 // ---------------------------------------------------------------- 鼠标
+static const int LINE_ROW_H = 24;
+static double LineListMaxScrollPx() {
+    RECT ll = g.rcLineList;
+    double viewH = (double)(ll.bottom - ll.top);
+    if (viewH < 1.0) viewH = 1.0;
+    double contentH = (double)g.chart.lines.size() * (double)LINE_ROW_H;
+    double m = contentH - viewH;
+    return m > 0.0 ? m : 0.0;
+}
+static void LineListScrollMetrics(int* trackTop, int* trackH, int* thumbH, int* travel,
+                                  int* thumbY, double* maxScroll) {
+    RECT ll = g.rcLineList;
+    int viewH = ll.bottom - ll.top;
+    if (viewH < 1) viewH = 1;
+    double contentH = (double)g.chart.lines.size() * (double)LINE_ROW_H;
+    *maxScroll = contentH > (double)viewH ? contentH - (double)viewH : 0.0;
+    int top = ll.top + 2, bot = ll.bottom - 2;
+    int th = bot - top; if (th < 1) th = 1;
+    int thumb = 1;
+    if (contentH > 0.0) thumb = (int)floor((double)th * (double)viewH / contentH + 0.5);
+    if (thumb < 18) thumb = 18;
+    if (thumb > th) thumb = th;
+    int trav = th - thumb;
+    double frac = (*maxScroll > 1e-9) ? (g.lineListScroll / *maxScroll) : 0.0;
+    if (frac < 0.0) frac = 0.0;
+    if (frac > 1.0) frac = 1.0;
+    *trackTop = top; *trackH = th; *thumbH = thumb; *travel = trav;
+    *thumbY = top + (int)floor((double)trav * frac + 0.5);
+}
+
 static void SelectTimelineFrame(int fx) {
     if (g.playing) StopPlayback();
     SeekFrame(fx, false);
 }
 
 void OnLButtonDown(POINT pt) {
+    g.pressBtn = 0;
+    if (g.modal == M_NONE) {
+        if (PtIn(g.rcPagePEr, pt)) { SwitchWorkPage(0); return; }
+        if (PtIn(g.rcPageAAr, pt)) { SwitchWorkPage(1); return; }
+    }
+    if (TextScrollMouseDown(pt)) return;   // 文字超宽时的横向拖动条优先
     if (g.modal != M_NONE) {
         int bid, dir;
         if (HitBoxArrow(pt, &bid, &dir)) {
@@ -3713,6 +5827,10 @@ void OnLButtonDown(POINT pt) {
     // 按钮
     int id = HitTestBtn(pt.x, pt.y);
     if (id > 0) {
+        g.pressBtn = id;
+        g.hoverBtn = id;
+        Refresh();
+        if (g.hwnd) UpdateWindow(g.hwnd);   // 按下瞬间立即显示“按下”配色
         switch (id) {
             case B_NEW: CmdNewChart(); break;
             case B_OPEN: CmdOpenFile(); break;
@@ -3724,6 +5842,9 @@ void OnLButtonDown(POINT pt) {
             case B_LOUD: CmdOpenLoudDialog(); break;
             case B_HITVOL: CmdOpenHitVolumeDialog(); break;
             case B_FIT: CmdOpenFitDialog(); break;
+            case B_ANALYZEKEYS: CmdAnalyzeKeyFrames(); break;
+            case B_KEYS: CmdOpenKeyFrames(); break;
+            case B_SHOWKEYS: ToggleShowKeyFrames(); break;
             case B_HELP: CmdOpenHelp(); break;
             case B_PLAY: TogglePlay(); break;
             case B_SPDN: SetPlaySpeed(g.playSpeed - 0.05); break;
@@ -3741,6 +5862,7 @@ void OnLButtonDown(POINT pt) {
             case B_LINE_DUP: CmdDuplicateLine(); break;
             case B_LINE_DEL: CmdDeleteLine(); break;
             case B_LINE_PROP: CmdOpenLineDialog(); break;
+            case B_NOISE: CmdOpenNoiseDialog(); break;
             case B_LINE_COPYNOTES: CmdCopyNotes(); break;
             case B_LAYER_PREV: {
                 Line& L = g.chart.CurLine();
@@ -3772,6 +5894,7 @@ void OnLButtonDown(POINT pt) {
             case B_N_DUP: DuplicateSelection(); break;
             case B_N_EDIT: CmdOpenNoteDialog(true); break;
             case B_N_DEL: DeleteSelection(); break;
+            case B_E_ADD: CmdOpenEventDialog(false, g.selKind == 2 ? g.selTrack : g.evTrackSel); break;
             case B_E_EDIT: CmdOpenEventDialog(true, g.selTrack); break;
             case B_E_DEL: DeleteSelection(); break;
             case B_E_DUP: DuplicateSelection(); break;
@@ -3783,10 +5906,40 @@ void OnLButtonDown(POINT pt) {
         return;
     }
 
-    // 左侧：判定线列表
+    // 左侧：判定线列表（像素滚动；滚轮平滑，滚动条可拖）
     if (PtIn(g.rcLineList, pt)) {
-        int row = (pt.y - g.rcLineList.top) / 24;
-        if (row >= 0 && row < (int)g.chart.lines.size()) {
+        RECT ll = g.rcLineList;
+        int nLines = (int)g.chart.lines.size();
+        double maxScroll = LineListMaxScrollPx();
+        if (maxScroll > 0.0 && pt.x >= ll.right - 11) {
+            int trackTop = 0, trackH = 0, thumbH = 0, travel = 0, thumbY = 0;
+            LineListScrollMetrics(&trackTop, &trackH, &thumbH, &travel, &thumbY, &maxScroll);
+            if (pt.y >= thumbY && pt.y < thumbY + thumbH) {
+                // 按住滑块：记录指针相对滑块顶端的偏移，拖动时严格跟手
+                g.dragMode = 12;
+                g.dragStart = pt;
+                g.dragOrigVal = (double)(pt.y - thumbY);
+                SetCapture(g.hwnd);
+                Refresh();
+                return;
+            }
+            // 点轨道空白：滑块中心跳到指针处，并可直接接着拖
+            if (travel > 0 && maxScroll > 0.0) {
+                double off = (double)(pt.y - trackTop) - thumbH * 0.5;
+                if (off < 0.0) off = 0.0;
+                if (off > (double)travel) off = (double)travel;
+                g.lineListScroll = g.lineListScrollTarget = off / (double)travel * maxScroll;
+            }
+            g.dragMode = 12;
+            g.dragStart = pt;
+            g.dragOrigVal = (double)(thumbH / 2);
+            SetCapture(g.hwnd);
+            Refresh();
+            return;
+        }
+        double yContent = g.lineListScroll + (double)(pt.y - ll.top);
+        int row = (int)floor(yContent / (double)LINE_ROW_H);
+        if (row >= 0 && row < nLines) {
             g.chart.curLine = row;
             g.chart.curLayer = 0;
             g.selKind = 0; g.selNotes.clear(); g.selNoteIdx = -1; g.selEvIdx = -1;
@@ -3997,6 +6150,16 @@ static void FinishDrag(bool moved) {
 }
 
 void OnLButtonUp(POINT pt) {
+    if (g.pressBtn) {
+        g.pressBtn = 0;
+        Refresh();
+    }
+    if (TextScrollDragging()) {
+        TextScrollMouseUp();
+        ReleaseCapture();
+        Refresh();
+        return;
+    }
     if (g.dragHelpScroll) {                // 松开帮助窗口的纵向滚动条滑块
         g.dragHelpScroll = false;
         ReleaseCapture();
@@ -4046,6 +6209,7 @@ void OnLButtonUp(POINT pt) {
         Refresh();
         return;
     }
+    if (g.dragMode == 12) { g.dragMode = 0; ReleaseCapture(); Refresh(); return; }
     if (g.dragMode == 10) { g.dragMode = 0; ReleaseCapture(); Refresh(); return; }
     if (g.dragMode == 3 || g.dragMode == 4 || g.dragMode == 6 || g.dragMode == 7 || g.dragMode == 8 || g.dragMode == 9) {
         FinishDrag(g.dragMoved != 0);
@@ -4059,7 +6223,7 @@ void OnLButtonUp(POINT pt) {
 }
 
 static void ShowContextMenu(POINT pt) {
-    if (g.modal != M_NONE) { ModalCancel(); return; }
+    if (g.modal != M_NONE) return;   // 对话框内右键不再关闭窗口
     if (g.activeBox) CommitBox();
     HMENU menu = CreatePopupMenu();
     int ctxNote = -1, ctxTrack = -1, ctxEv = -1;
@@ -4179,6 +6343,7 @@ void OnMouseMove(POINT pt, bool capture) {
     (void)capture;
     g.lastMouse = pt;
 
+    if (TextScrollDragging()) { TextScrollMouseMove(pt); return; }
     // 模态框
     if (g.modal != M_NONE) {
         if (g.dragHelpScroll) {            // v14：拖帮助窗口的纵向滚动条滑块
@@ -4258,6 +6423,20 @@ void OnMouseMove(POINT pt, bool capture) {
         if (cy > g.rcTlNotes.bottom) cy = g.rcTlNotes.bottom;
         g.boxSelRect.right = cx; g.boxSelRect.bottom = cy;
         Refresh();
+        return;
+    }
+    if (g.dragMode == 12) {
+        // 拖动左侧判定线列表滚动条滑块：滑块顶端严格跟手
+        int trackTop = 0, trackH = 0, thumbH = 0, travel = 0, thumbY = 0;
+        double maxScroll = 0.0;
+        LineListScrollMetrics(&trackTop, &trackH, &thumbH, &travel, &thumbY, &maxScroll);
+        if (travel > 0 && maxScroll > 0.0) {
+            double off = (double)pt.y - g.dragOrigVal - (double)trackTop;
+            if (off < 0.0) off = 0.0;
+            if (off > (double)travel) off = (double)travel;
+            g.lineListScroll = g.lineListScrollTarget = off / (double)travel * maxScroll;
+            Refresh();
+        }
         return;
     }
     if (g.dragMode == 10) {
@@ -4421,11 +6600,36 @@ void OnMouseMove(POINT pt, bool capture) {
 
     // 悬停
     int id = HitTestBtn(pt.x, pt.y);
-    if (id != g.hoverBtn) {
+    int kfFrame = -1;
+    if (id == 0 && g.modal == M_NONE && g.showKeyFrames && g.doc.hasAudio && !g.keyFrames.empty() &&
+        pt.x >= g.rcTlPlot.left && pt.x <= g.rcTlPlot.right &&
+        pt.y >= g.rcTlKeys.top - 4 && pt.y <= g.rcTlKeys.bottom + 4) {
+        double tm = g.viewStart + (double)(pt.x - g.rcTlPlot.left) / (g.pxPerSec > 0.0001 ? g.pxPerSec : 1.0);
+        int tf = (int)floor(tm * 1000.0 + 0.5);
+        int tolMs = (int)ceil(5.0 * 1000.0 / (g.pxPerSec > 0.0001 ? g.pxPerSec : 1.0)) + 1;
+        int best = -1, bestD = 0x7fffffff;
+        size_t lo = 0, hi = g.keyFrames.size();
+        while (lo < hi) {
+            size_t mid = (lo + hi) >> 1;
+            if (g.keyFrames[mid].frame < tf) lo = mid + 1; else hi = mid;
+        }
+        for (int di = -1; di <= 1; di++) {
+            long long ix = (long long)lo + di;
+            if (ix < 0 || ix >= (long long)g.keyFrames.size()) continue;
+            int df = abs(g.keyFrames[(size_t)ix].frame - tf);
+            if (df < bestD) { bestD = df; best = g.keyFrames[(size_t)ix].frame; }
+        }
+        if (best >= 0 && bestD <= tolMs) { kfFrame = best; id = 900000; }
+    }
+    int prevKfTip = g.kfTipFrame;
+    if (kfFrame >= 0) g.kfTipFrame = kfFrame;
+    if (id != g.hoverBtn || (id == 900000 && kfFrame != prevKfTip)) {
         g.hoverBtn = id;
         g.hoverSince = GetTickCount64();
         g.tipVisible = false;
         Refresh();
+    } else if (id == 0 && g.kfTipFrame != -1) {
+        g.kfTipFrame = -1;
     }
 }
 
@@ -4453,6 +6657,17 @@ void OnMouseWheel(int delta, POINT pt, bool ctrl) {
     }
     if (g.modal != M_NONE) return;
     if (g.activeBox) CommitBox();          // 与 mp3_analyzer 一致：滚轮前先提交输入框
+    if (PtIn(g.rcLineList, pt)) {
+        double maxScroll = LineListMaxScrollPx();
+        if (maxScroll > 0.0 && delta != 0) {
+            // 连续滚动：按实际滚动量累计目标像素；OnTimer 里向目标平滑逼近，不再一格一行地跳
+            g.lineListScrollTarget -= (double)delta / 120.0 * 72.0;
+            if (g.lineListScrollTarget < 0.0) g.lineListScrollTarget = 0.0;
+            if (g.lineListScrollTarget > maxScroll) g.lineListScrollTarget = maxScroll;
+            Refresh();
+        }
+        return;
+    }
     RECT tlArea = { g.rcTimeline.left, g.rcTlHead.top, g.rcTimeline.right, g.rcTimeline.bottom };
     // 与 AAr 一致：Ctrl+滚轮在窗口任意位置都以鼠标光标的横坐标为时间锚点（含底部拖动条上）
     if (ctrl) {
@@ -4487,26 +6702,58 @@ void OnMouseMoveWrap(POINT pt) {
 
 // ---------------------------------------------------------------- 定时器 / 拖放
 void OnTimer() {
+    // 左侧判定线列表的连续平滑滚动：每 20ms 向目标像素逼近，滚轮/自动跟随时不再整行跳
+    bool llAnim = false;
+    if (g.modal == M_NONE) {
+        double maxS = LineListMaxScrollPx();
+        if (g.lineListScrollTarget < 0.0) g.lineListScrollTarget = 0.0;
+        if (g.lineListScrollTarget > maxS) g.lineListScrollTarget = maxS;
+        double d = g.lineListScrollTarget - g.lineListScroll;
+        if (fabs(d) > 0.05) {
+            if (fabs(d) <= 0.35) g.lineListScroll = g.lineListScrollTarget;
+            else g.lineListScroll += d * 0.36;
+            llAnim = true;
+        }
+    }
+    if (g.kfBusy) {
+        static ULONGLONG lastKfRepaint = 0;
+        ULONGLONG nowk = GetTickCount64();
+        g.kfProgress = g.kfJob.progress / 1000.0f;
+        if (nowk - lastKfRepaint >= 40) {
+            lastKfRepaint = nowk;
+            if (g.hwnd) { g_litePaint = false; InvalidateRect(g.hwnd, nullptr, TRUE); }
+        }
+    }
     if (g.playing) {
-        g.player.Pump();
-        double pos = g.player.Position();
-        double dur = AudioDuration();
+        double pos = 0.0;
+        double dur = PreviewEndAudio();
+        if (g.doc.hasAudio) {
+            g.player.Pump();
+            pos = g.player.Position();
+        } else {
+            ULONGLONG now = GetTickCount64();
+            pos = g.silentStartPos + (double)(now - g.silentStartTick) / 1000.0 * g.playSpeed;
+            if (pos > dur) pos = dur;
+        }
         g.playTime = pos;
-        // 打击音效：音符到判定线的时刻（当前音频时间窗口内）触发
-        if (pos < g.lastHitAudio - 0.05) g.lastHitAudio = pos;
-        double a0 = g.lastHitAudio, a1 = pos;
-        if (a1 > a0 && a1 - a0 < 0.5) {
-            EnsureCompiled();
-            for (size_t li = 0; li < g.chart.lines.size(); li++) {
-                const Line& L = g.chart.lines[li];
-                double factor = L.bpmFactor > 0.01 ? L.bpmFactor : 1.0;
-                for (size_t k = 0; k < L.notes.size(); k++) {
-                    const Note& n = L.notes[k];
-                    if (n.isFake) continue;
-                    double hitAudio = AudioOfChartSec(g.cc.tempo.Sec(n.start, factor));
-                    if (hitAudio > a0 + 0.0005 && hitAudio <= a1 + 0.006) {
-                        int kind = (n.type == 3) ? HS_FLICK : ((n.type == 4) ? HS_DRAG : HS_CLICK);
-                        g.hitSnd.Play(kind, (float)g.hitVolume);
+        // 打击音效：有音频时已由播放器在输出 PCM 中按样本精确混音（无逐音符 waveOut 调用延迟）；
+        // 无音频的静音预览才走这里按时间窗口触发。
+        if (!g.doc.hasAudio) {
+            if (pos < g.lastHitAudio - 0.05) g.lastHitAudio = pos;
+            double a0 = g.lastHitAudio, a1 = pos;
+            if (a1 > a0 && a1 - a0 < 0.5) {
+                EnsureCompiled();
+                for (size_t li = 0; li < g.chart.lines.size(); li++) {
+                    const Line& L = g.chart.lines[li];
+                    double factor = L.bpmFactor > 0.01 ? L.bpmFactor : 1.0;
+                    for (size_t k = 0; k < L.notes.size(); k++) {
+                        const Note& n = L.notes[k];
+                        if (n.isFake) continue;
+                        double hitAudio = AudioOfChartSec(g.cc.tempo.Sec(n.start, factor));
+                        if (hitAudio > a0 + 0.0005 && hitAudio <= a1 + 0.006) {
+                            int kind = (n.type == 3) ? HS_FLICK : ((n.type == 4) ? HS_DRAG : HS_CLICK);
+                            g.hitSnd.Play(kind, (float)g.hitVolume);
+                        }
                     }
                 }
             }
@@ -4518,19 +6765,23 @@ void OnTimer() {
         if (f != g.frame) {
             g.frame = f;
             SyncFrameText();
-            if (g.follow) EnsureFrameVisible();
+            if (g.follow) FollowFrameAnchor();
         }
-        if (g.player.Finished() || pos >= dur - 0.004) {
-            g.player.StopBuffer();
+        bool ended = g.doc.hasAudio ? (g.player.Finished() || pos >= dur - 0.004) : (pos >= dur - 0.004);
+        if (ended) {
+            if (g.doc.hasAudio) g.player.StopBuffer();
             g.playing = false;
             g.hitSnd.StopAll();
             g.effectsSince = 1e18;
-            g.frame = MaxFrame();
+            g.playTime = dur;
+            int endF = FrameOfAudioSec(dur);
+            if (endF > MaxFrame()) endF = MaxFrame();
+            g.frame = endF;
             SyncFrameText();
             Refresh();
             return;
         }
-        g_litePaint = true;
+        g_litePaint = !llAnim;
         if (g.hwnd) InvalidateRect(g.hwnd, nullptr, FALSE);
         return;
     }
@@ -4548,6 +6799,10 @@ void OnTimer() {
         g.notice.clear();
         Refresh();
     }
+    if (llAnim) {
+        g_litePaint = false;
+        if (g.hwnd) InvalidateRect(g.hwnd, nullptr, FALSE);
+    }
 }
 
 void OnDropFiles(HDROP h) {
@@ -4560,3 +6815,7 @@ void OnDropFiles(HDROP h) {
 }
 
 void OnMouseMoveDispatch(POINT pt) { OnMouseMoveWrap(pt); }
+
+
+
+
